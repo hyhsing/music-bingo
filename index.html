@@ -63,6 +63,8 @@
   #settings .upload input { font-size: 13px; max-width: 250px; }
   #tuneStatus { margin: 0; font-size: 13px; min-height: 1em; }
   #tuneStatus:empty { display: none; }
+  #ownHit { width: 76px; font: inherit; border-radius: 8px; border: 1px solid #b8892f88; padding: 3px 6px; }
+  #hitRow[hidden] { display: none; }
   #backupStatus { margin: 0; font-size: 13px; line-height: 1.6; }
   #settings h3 { font-size: 14px; opacity: .7; border-top: 1px solid #b8892f55; padding-top: 7px; }
   dialog p { font-size: 14px; line-height: 1.7; color: #c8d1f5; margin: 8px 0; }
@@ -276,13 +278,14 @@
   <div class="row">
     <label class="upload">放自己的音檔 <input type="file" id="tuneFile" accept="audio/*"></label>
   </div>
-  <label>自選音檔開球時間
+  <label>音檔開球時間
     <select id="ownReveal">
+      <option value="hit">重擊對準開球（配合鼓聲）</option>
       <option value="match">音樂播完就開球</option>
-      <option value="fixed">固定約 5 秒開球</option>
+      <option value="fixed">固定長度（約 4.5 秒完成）</option>
     </select>
   </label>
-  <label><input type="checkbox" id="ownStretch"> 過場動畫配合音檔長度（自選音檔用）</label>
+  <label id="hitRow">重擊在音檔第 <input type="number" id="ownHit" min="0" max="10" step="0.01" placeholder="自動"> 秒</label>
   <p id="tuneStatus" aria-live="polite"></p>
   <label>過場順序
     <select id="rollOrder">
@@ -758,6 +761,8 @@ function tumble(b) {
 
 function frame() {
   step();
+  const thump = busy ? beatNow() : 0;
+  $('canvas').style.transform = thump ? `scale(${(1 + thump * .022).toFixed(4)})` : '';
   if (busy && !wasBusy) for (const b of balls) b.face = randomRest(); // 每次攪拌後停在不同角度
   wasBusy = busy;
   ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
@@ -999,12 +1004,31 @@ const TUNES = {
     [1046.5, 1], [987.77, .75], [880, .25], [783.99, 1.5], [698.46, .5], [659.25, 1], [587.33, 1], [523.25, 1.5],
     [783.99, .5], [880, 1.5], [880, .5], [987.77, 1.5], [987.77, .5]] }
 };
-const TUNE_SECONDS = 3; // 內建旋律長度，結尾的長音剛好落在轉球結束時
+const TUNE_SECONDS = .92; // 內建旋律只取開頭幾個音，結尾的長音剛好落在轉球結束時
+const TUNE_BEATS = 4;
 const OWN_MAX_SECONDS = 10; // 自選音檔最長播這麼久
-const usingOwnTrack = () => state.spinTune === 'own' && Boolean(ownTrack);
-const OWN_FIXED_SECONDS = 5; // 「固定約 5 秒開球」用的時間
-const fixedReveal = () => state.ownReveal === 'fixed';
-const ownSeconds = () => Math.min(ownTrack.buffer.duration, fixedReveal() ? OWN_FIXED_SECONDS : OWN_MAX_SECONDS);
+let siteTrack = null; // 網站旁邊的 spin.mp3（預設轉球音樂）
+const spinKey = () => state.spinTune || (siteTrack ? 'site' : 'jingle');
+const trackFor = key => key === 'own' ? ownTrack : key === 'site' ? siteTrack : null;
+const currentTrack = () => trackFor(spinKey());
+const usingOwnTrack = () => Boolean(currentTrack()); // 用音檔（自選或網站預設）而不是合成曲
+// 聲音實際結束的時間：結尾幾乎聽不到的空白不算在內
+function audibleSeconds(buffer) {
+  if (!buffer.getChannelData) return buffer.duration;
+  const channels = Array.from({ length: buffer.numberOfChannels }, (_, i) => buffer.getChannelData(i));
+  let peak = 0;
+  for (const data of channels) for (let i = 0; i < data.length; i++) peak = Math.max(peak, Math.abs(data[i]));
+  let last = buffer.length - 1;
+  while (last > 0 && channels.every(data => Math.abs(data[last]) < peak * .02)) last--;
+  return peak ? Math.min(buffer.duration, last / buffer.sampleRate + .15) : buffer.duration;
+}
+const trackSeconds = track => track.heard ??= audibleSeconds(track.buffer);
+const OWN_FIXED_SECONDS = 3.5; // 「固定長度」模式：聲音播到第幾秒開球（整段約 4.5 秒）
+// 開球時間模式。沒選過時：網站預設鼓聲用「重擊對準開球」，其他音檔用「固定長度」（兩者整段都約 4.5 秒）
+const revealMode = (key = spinKey()) => state.ownReveal || (key === 'site' ? 'hit' : 'fixed');
+const fixedReveal = () => revealMode() === 'fixed';
+const hitReveal = (key = spinKey()) => revealMode(key) === 'hit' && Boolean(trackFor(key));
+const ownSeconds = (track = currentTrack()) => Math.min(trackSeconds(track), fixedReveal() ? OWN_FIXED_SECONDS : OWN_MAX_SECONDS);
 let audio = null;
 
 function tone(freq, at, length, volume) {
@@ -1040,19 +1064,129 @@ function fileStore(mode, run) {
 }
 const decodeAudio = bytes => new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(2, 1, 44100).decodeAudioData(bytes);
 
+/* ---------- 鼓聲對拍：重擊對準「登登！」 ---------- */
+const SPIN_SECONDS = 1; // 轉球時間
+const HIT_TARGET = 3.52; // 重擊希望落在聲音開始後第幾秒（加上 0.08 秒起播，約在按下後 3.6 秒）
+
+// 每 10 毫秒一格的音量
+function loudness(buffer) {
+  const data = buffer.getChannelData(0), hop = Math.round(buffer.sampleRate / 100), out = [];
+  for (let i = 0; i < data.length; i += hop) {
+    let peak = 0;
+    for (let j = i; j < Math.min(data.length, i + hop); j++) peak = Math.max(peak, Math.abs(data[j]));
+    out.push(peak);
+  }
+  return out;
+}
+
+// 重擊：開頭 0.6 秒之後最大聲的那一下
+function detectHit(buffer) {
+  const env = loudness(buffer);
+  let best = Math.min(60, env.length - 1);
+  for (let i = best; i < Math.min(env.length, 1000); i++) if (env[i] > env[best]) best = i;
+  return best / 100;
+}
+const hitTime = track => {
+  const manual = Number(state.ownHit);
+  if (state.ownHit !== undefined && state.ownHit !== '' && manual > 0 && manual < track.buffer.duration) return manual;
+  return track.autoHit ??= detectHit(track.buffer);
+};
+
+// 鼓點的重複週期（秒）：在重擊前的鼓滾裡找最像自己的間隔
+function rollPeriod(env, hit) {
+  const rise = env.map((v, i) => Math.max(0, v - (env[i - 1] || 0)));
+  const from = Math.max(0, Math.round((hit - 1.6) * 100)), to = Math.round((hit - .08) * 100);
+  let best = .53, score = 0;
+  for (let lag = 40; lag <= 70; lag++) {
+    let sum = 0, count = 0;
+    for (let i = from + lag; i < to; i++) { sum += rise[i] * rise[i - lag]; count++; }
+    if (count > 20 && sum / count > score) { score = sum / count; best = lag / 100; }
+  }
+  return best;
+}
+
+// 回傳要播放的聲音和開球秒數。重擊太早時，照著鼓點重複中段的鼓滾，讓重擊往後移
+function drumPlan(track) {
+  const hit = hitTime(track), id = hit.toFixed(3);
+  if (track.plan?.id === id) return track.plan;
+  const source = track.buffer, rate = source.sampleRate, env = loudness(source);
+  const period = rollPeriod(env, hit);
+  const repeats = Math.max(0, Math.round((HIT_TARGET - hit) / period));
+  if (!repeats || hit - 3 * period < .12) return track.plan = { id, buffer: source, reveal: hit, period, repeats: 0 };
+  // 剪接點對到附近鼓點的前面一點，接起來才不會斷拍
+  const snap = at => {
+    let top = Math.round(at * 100);
+    for (let i = top - 6; i <= top + 6; i++) if ((env[i] || 0) > (env[top] || 0)) top = i;
+    return Math.max(0, top / 100 - .012);
+  };
+  const a = snap(hit - 3 * period), b = snap(hit - 2 * period), c = snap(hit - period);
+  const first = Math.floor(repeats / 2), second = repeats - first;
+  const pieces = [[0, b], ...Array(first).fill([a, b]), [b, c], ...Array(second).fill([b, c]), [c, source.duration]];
+  const fade = Math.round(rate * .012);
+  const spans = pieces.map(([from, to]) => [Math.round(from * rate), Math.min(source.length, Math.round(to * rate))]);
+  const length = spans.reduce((sum, [from, to]) => sum + to - from, 0);
+  const buffer = new AudioBuffer({ numberOfChannels: source.numberOfChannels, length, sampleRate: rate });
+  for (let ch = 0; ch < source.numberOfChannels; ch++) {
+    const input = source.getChannelData(ch), output = buffer.getChannelData(ch);
+    let at = 0;
+    spans.forEach(([from, to], index) => {
+      for (let i = from; i < to; i++) output[at + i - from] = input[i];
+      if (index) for (let i = 0; i < fade && from - fade + i >= 0; i++) { // 接點前後交叉淡化
+        const mix = i / fade, previousEnd = spans[index - 1][1];
+        output[at - fade + i] = input[Math.min(source.length - 1, previousEnd - fade + i)] * (1 - mix) + input[from - fade + i] * mix;
+      }
+      at += to - from;
+    });
+  }
+  const added = (length - source.length) / rate;
+  return track.plan = { id, buffer, reveal: hit + added, period, repeats };
+}
+
+// 讓畫面跟著鼓點跳：回傳目前這一刻的鼓點強度（0～1）
+let drumBeat = null; // { env, start }
+function beatNow() {
+  if (!drumBeat || !audio) return 0;
+  const i = Math.floor((audio.currentTime - drumBeat.start) * 100);
+  if (i < 0 || i >= drumBeat.env.length) return 0;
+  let before = 0;
+  for (let k = 3; k <= 9; k++) before += drumBeat.env[i - k] || 0;
+  const punch = Math.max(0, Math.max(drumBeat.env[i], drumBeat.env[i - 1] || 0, drumBeat.env[i - 2] || 0) - before / 7);
+  return Math.min(1, punch / drumBeat.top * 2.6);
+}
+function followBeat(buffer, start) {
+  const env = loudness(buffer);
+  drumBeat = { env, start, top: Math.max(...env) || 1 };
+}
+
 function playTune(key) {
   let at = audio.currentTime + .08;
-  if (key === 'own' && ownTrack) {
-    const src = audio.createBufferSource(), gain = audio.createGain(), length = ownSeconds();
-    const fadeOut = ownTrack.buffer.duration > length ? .6 : .04; // 整段播完；只有超過上限被截短時才明顯淡出
-    src.buffer = ownTrack.buffer;
+  drumBeat = null;
+  const track = trackFor(key);
+  if (track && hitReveal(key)) { // 重擊對準開球：重擊後讓餘音響一下再淡出，不蓋到接下來的歌
+    const plan = drumPlan(track), src = audio.createBufferSource(), gain = audio.createGain();
+    const end = Math.min(plan.buffer.duration, plan.reveal + CUT.hold + CUT.out);
+    src.buffer = plan.buffer;
+    gain.gain.setValueAtTime(.85, at); gain.gain.setValueAtTime(.85, at + Math.max(0, end - .5)); gain.gain.linearRampToValueAtTime(0, at + end);
+    src.connect(gain).connect(audio.destination);
+    src.start(at); src.stop(at + end);
+    followBeat(plan.buffer, at);
+    return at + end;
+  }
+  if (track) {
+    const src = audio.createBufferSource(), gain = audio.createGain(), length = ownSeconds(track);
+    const fadeOut = trackSeconds(track) > length + .05 ? .6 : .04; // 整段播完；只有超過上限被截短時才明顯淡出
+    src.buffer = track.buffer;
     gain.gain.setValueAtTime(.8, at); gain.gain.setValueAtTime(.8, at + length - fadeOut); gain.gain.linearRampToValueAtTime(0, at + length);
     src.connect(gain).connect(audio.destination);
     src.start(at); src.stop(at + length);
+    followBeat(track.buffer, at);
     return at + length;
   }
-  const tune = TUNES[key] || TUNES.jingle, beat = TUNE_SECONDS / tune.notes.reduce((sum, [, beats]) => sum + beats, 0);
-  for (const [freq, beats] of tune.notes) {
+  const tune = TUNES[key] || TUNES.jingle;
+  let used = 0;
+  const opening = tune.notes.filter(([, beats]) => (used += beats) <= TUNE_BEATS);
+  const beat = TUNE_SECONDS / opening.reduce((sum, [, beats]) => sum + beats, 0);
+  for (const [freq, beats] of opening) {
     chime(freq, at, Math.max(.22, beats * beat * 1.3));
     at += beats * beat;
   }
@@ -1061,28 +1195,28 @@ function playTune(key) {
 }
 
 // 回傳轉球時間（毫秒）。用自選音檔時，轉球＋過場滾動的時間配合開球時間：
-// 「音樂播完就開球」跟著音檔長度；「固定約 5 秒」不管音檔長短都在第 5 秒開球
+// 「音樂播完就開球」跟著音檔長度（整段長度會跟著變）；「固定長度」不管音檔長短，整段都約 4.5 秒
 function spinSound(kind) {
   const Ctx = window.AudioContext || window.webkitAudioContext;
-  if (!state.spinMusic || !Ctx) return 1800;
+  if (!state.spinMusic || !Ctx) return SPIN_SECONDS * 1000;
   audio ||= new Ctx();
   audio.resume();
-  let seconds = playTune(state.spinTune) - audio.currentTime;
+  const key = spinKey();
+  let seconds = playTune(key) - audio.currentTime;
   if (!usingOwnTrack()) return Math.round(seconds * 1000);
-  if (fixedReveal()) seconds += OWN_FIXED_SECONDS - ownSeconds(); // 音檔比 5 秒短時，多等一下再開球
-  return Math.round(Math.max(1.2, seconds - rollSeconds(kind)) * 1000);
+  if (hitReveal(key)) {
+    // 聲音從 0.08 秒後開始，開球＝轉球時間＋過場時間
+    const reveal = .08 + drumPlan(trackFor(key)).reveal;
+    return Math.round(Math.max(.3, reveal - rollSeconds(kind)) * 1000);
+  }
+  if (fixedReveal()) seconds += OWN_FIXED_SECONDS - ownSeconds(); // 音檔比較短時，多等一下再開球
+  return Math.round(Math.max(.8, seconds - rollSeconds(kind)) * 1000);
 }
 
 /* ---------- 動漫風滾球過場 ---------- */
-const CUT = { roll: 3, hold: 1.25, out: .35 }; // 秒
-const ROLL_LIMITS = { min: 1.7, max: 4 }; // 「動畫配合音檔」時過場最短、最長
-// 過場秒數。勾了「動畫配合音檔」時：轉球約留 2 秒，其餘時間演過場；沒勾就是 3 秒
-function stretchedRoll() {
-  if (!state.ownStretch || !usingOwnTrack()) return null;
-  const reveal = fixedReveal() ? OWN_FIXED_SECONDS : ownSeconds();
-  return Math.min(ROLL_LIMITS.max, Math.max(ROLL_LIMITS.min, reveal - 2));
-}
-const rollSeconds = () => stretchedRoll() ?? CUT.roll;
+// 按下抽球到過場收完共 4.5 秒：轉球約 1.0＋劇情 2.6＋揭曉停留 0.6＋收起 0.3
+const CUT = { roll: 2.6, hold: .6, out: .3 }; // 秒
+const rollSeconds = () => CUT.roll; // 20 種劇情長度相同
 const clamp = v => Math.max(0, Math.min(1, v));
 const easeOut = v => 1 - (1 - v) ** 3;
 const backOut = v => 1 + 2.7 * (v - 1) ** 3 + 1.7 * (v - 1) ** 2;
@@ -2319,6 +2453,8 @@ function paintCut(g, t, n, kind = 'A') {
   const open = easeOut(clamp(t / .18)) * (1 - clamp((t - long - CUT.hold) / CUT.out) ** 2);
   g.clearRect(0, 0, 1000, 1080);
   g.save();
+  const pulse = hit < 0 ? beatNow() * (.35 + .65 * p) : 0; // 越接近開球跳得越明顯
+  if (pulse) { g.translate(500, 540); g.scale(1 + pulse * .045, 1 + pulse * .045); g.translate(-500, -540); }
   const shake = hit > 0 && hit < .35 ? (1 - hit / .35) * 24 : 0;
   g.translate(Math.sin(t * 90) * shake, Math.cos(t * 77) * shake);
   // 斜切的漫畫分格，蓋住整個球機
@@ -2564,28 +2700,34 @@ $('rollOrder').value = state.rollOrder || 'random';
 $('rollOrder').onchange = e => { state.rollOrder = e.target.value; save(); };
 // 轉球曲目設定
 function ownNote() {
-  const total = ownTrack.buffer.duration, played = ownSeconds();
-  const cut = total > played + .05 ? `只播前 ${played} 秒後淡出，` : '';
-  const when = !fixedReveal() ? `開球會配合在第 ${played.toFixed(1)} 秒左右（音檔太短時會稍晚一點）`
-    : total < OWN_FIXED_SECONDS - .05 ? `音樂約第 ${total.toFixed(1)} 秒播完，第 ${OWN_FIXED_SECONDS} 秒左右開球` : `第 ${OWN_FIXED_SECONDS} 秒左右開球`;
-  const roll = stretchedRoll(), reveal = fixedReveal() ? OWN_FIXED_SECONDS : played;
-  const split = roll ? `；轉球約 ${Math.max(1.2, reveal - roll).toFixed(1)} 秒、過場動畫約 ${roll.toFixed(1)} 秒` : '';
-  return `長度 ${total.toFixed(1)} 秒，${cut}${when}${split}；過場合成音效不會疊上去。`;
+  if (hitReveal()) {
+    const track = currentTrack(), plan = drumPlan(track), at = hitTime(track);
+    const how = plan.repeats ? `重複中段鼓滾 ${plan.repeats} 次，讓重擊延到第 ${plan.reveal.toFixed(1)} 秒` : `在重擊的第 ${plan.reveal.toFixed(1)} 秒`;
+    const early = plan.reveal < CUT.roll + .3 ? '（重擊太早又無法延長，開球會比重擊晚）' : '';
+    return `重擊在音檔第 ${at.toFixed(2)} 秒；${how}開球${early}。畫面會跟著鼓點跳動。`;
+  }
+  const track = currentTrack(), total = track.buffer.duration, heard = trackSeconds(track), played = ownSeconds();
+  const cut = heard > played + .05 ? `只播前 ${played} 秒後淡出，` : total > heard + .3 ? `聲音約到第 ${heard.toFixed(1)} 秒（結尾空白不計），` : '';
+  const when = !fixedReveal() ? `開球約在第 ${Math.max(played, CUT.roll + .8).toFixed(1)} 秒`
+    : heard < OWN_FIXED_SECONDS - .05 ? `音樂約第 ${heard.toFixed(1)} 秒播完，第 ${OWN_FIXED_SECONDS} 秒左右開球` : `第 ${OWN_FIXED_SECONDS} 秒左右開球`;
+  return `長度 ${total.toFixed(1)} 秒，${cut}${when}；過場劇情 ${CUT.roll} 秒，過場合成音效不會疊上去。`;
 }
 function renderTunes() {
   const options = Object.entries(TUNES).map(([key, tune]) => [key, tune.name]);
+  if (siteTrack) options.unshift(['site', siteTrack.name]);
   if (ownTrack) options.push(['own', `自選：${ownTrack.name}`]);
   $('spinTune').replaceChildren(...options.map(([key, name]) => new Option(name, key)));
-  $('spinTune').value = options.some(([key]) => key === state.spinTune) ? state.spinTune : 'jingle';
-  $('ownReveal').value = fixedReveal() ? 'fixed' : 'match';
+  $('spinTune').value = options.some(([key]) => key === spinKey()) ? spinKey() : 'jingle';
+  $('ownReveal').value = revealMode();
+  $('hitRow').hidden = !hitReveal();
+  $('ownHit').value = state.ownHit ?? '';
+  $('ownHit').placeholder = hitReveal() ? `自動 ${(currentTrack().autoHit ??= detectHit(currentTrack().buffer)).toFixed(2)}` : '自動';
   $('ownReveal').disabled = !usingOwnTrack();
-  $('ownStretch').checked = state.ownStretch === true;
-  $('ownStretch').disabled = !usingOwnTrack();
   $('tuneStatus').textContent = usingOwnTrack() ? ownNote() : '';
 }
 $('spinTune').onchange = e => { state.spinTune = e.target.value; save(); renderTunes(); };
 $('ownReveal').onchange = e => { state.ownReveal = e.target.value; save(); renderTunes(); };
-$('ownStretch').onchange = e => { state.ownStretch = e.target.checked; save(); renderTunes(); };
+$('ownHit').onchange = e => { state.ownHit = e.target.value; save(); renderTunes(); };
 let trying = false;
 $('tuneTry').onclick = () => {
   const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -2604,13 +2746,17 @@ $('tuneFile').onchange = async e => {
   try { bytes = await file.arrayBuffer(); buffer = await decodeAudio(bytes.slice(0)); }
   catch { $('tuneStatus').textContent = '這個檔案無法播放，請改用 MP3、M4A 或 WAV。'; return; }
   ownTrack = { name: file.name, buffer, bytes };
-  state.spinTune = 'own'; save(); renderTunes();
+  state.spinTune = 'own'; state.ownHit = ''; save(); renderTunes();
   try {
     await fileStore('readwrite', store => store.put({ name: file.name, bytes }, 'spin'));
     $('tuneStatus').textContent = `已換成自選音檔（存在這台電腦的瀏覽器）。${ownNote()}`;
   } catch { $('tuneStatus').textContent = '現在可以播放，但瀏覽器存不起來，重新整理後要再選一次。'; }
 };
 renderTunes();
+// 讀取網站旁邊的預設轉球音樂；沒有這個檔案就用內建曲目
+fetch('spin.mp3')
+  .then(async r => { if (r.ok) { siteTrack = { name: '鼓聲（網站預設）', buffer: await decodeAudio(await r.arrayBuffer()) }; renderTunes(); } })
+  .catch(() => {});
 fileStore('readonly', store => store.get('spin'))
   .then(async saved => { if (saved) { ownTrack = { name: saved.name, bytes: saved.bytes, buffer: await decodeAudio(saved.bytes.slice(0)) }; renderTunes(); } })
   .catch(() => {});
@@ -2631,7 +2777,7 @@ async function buildBackup() {
   const { guess, voice, spinMusic, max, text } = state;
   return {
     type: BACKUP_TYPE, version: 1,
-    settings: { guess, voice, spinMusic, max, spinTune: state.spinTune || 'jingle', ownReveal: fixedReveal() ? 'fixed' : 'match', ownStretch: state.ownStretch === true, rollOrder: state.rollOrder || 'random', theme: state.theme === 'light' ? 'light' : 'night' },
+    settings: { guess, voice, spinMusic, max, spinTune: spinKey(), ownReveal: revealMode(), ownHit: state.ownHit || '', rollOrder: state.rollOrder || 'random', theme: state.theme === 'light' ? 'light' : 'night' },
     songs: state.songs,
     songsText: text || songLines(state.songs),
     audio: ownTrack ? { name: ownTrack.name, data: await toBase64(ownTrack.bytes) } : null
@@ -2654,9 +2800,9 @@ async function readBackup(raw) {
   const settings = {
     guess: from.guess !== false, voice: from.voice === true, spinMusic: from.spinMusic !== false,
     max: pick(from.max, [20, 25, 50, 75], 20),
-    spinTune: pick(from.spinTune, [...Object.keys(TUNES), 'own'], 'jingle'),
-    ownReveal: pick(from.ownReveal, ['match', 'fixed'], 'match'),
-    ownStretch: from.ownStretch === true,
+    spinTune: pick(from.spinTune, [...Object.keys(TUNES), 'own', 'site'], 'jingle'),
+    ownReveal: pick(from.ownReveal, ['hit', 'match', 'fixed'], 'match'),
+    ownHit: Number(from.ownHit) > 0 && Number(from.ownHit) <= 10 ? String(Number(from.ownHit)) : '',
     rollOrder: pick(from.rollOrder, ['random', 'loop'], 'random'),
     theme: pick(from.theme, ['night', 'light'], 'night')
   };
