@@ -58,12 +58,13 @@
   dialog { margin: auto; width: min(720px, 94vw); background: #0f1844; color: #fff; border: 1px solid #ffffff33; border-radius: 16px; padding: 20px; }
   dialog::backdrop { background: #000a; }
   #settings { width: min(460px, 94vw); }
-  #settings[open] { display: flex; flex-direction: column; gap: 12px; }
+  #settings[open] { display: flex; flex-direction: column; gap: 8px; }
   #settings select { max-width: 270px; }
   #settings .upload input { font-size: 13px; max-width: 250px; }
   #tuneStatus { margin: 0; font-size: 13px; min-height: 1em; }
   #tuneStatus:empty { display: none; }
-  #settings h3 { font-size: 14px; opacity: .7; border-top: 1px solid #b8892f55; padding-top: 10px; }
+  #backupStatus { margin: 0; font-size: 13px; line-height: 1.6; }
+  #settings h3 { font-size: 14px; opacity: .7; border-top: 1px solid #b8892f55; padding-top: 7px; }
   dialog p { font-size: 14px; line-height: 1.7; color: #c8d1f5; margin: 8px 0; }
   textarea { width: 100%; height: 46vh; background: #060a22; color: #fff; border: 1px solid #ffffff33; border-radius: 10px; padding: 10px; font: 13px/1.7 ui-monospace, Menlo, monospace; white-space: pre; }
   code { background: #ffffff1a; padding: 1px 5px; border-radius: 4px; }
@@ -275,6 +276,13 @@
   <div class="row">
     <label class="upload">放自己的音檔 <input type="file" id="tuneFile" accept="audio/*"></label>
   </div>
+  <label>自選音檔開球時間
+    <select id="ownReveal">
+      <option value="match">音樂播完就開球</option>
+      <option value="fixed">固定約 5 秒開球</option>
+    </select>
+  </label>
+  <label><input type="checkbox" id="ownStretch"> 過場動畫配合音檔長度（自選音檔用）</label>
   <p id="tuneStatus" aria-live="polite"></p>
   <label>過場順序
     <select id="rollOrder">
@@ -299,6 +307,12 @@
     <button id="cardsBtn">🎟 賓果卡</button>
     <button id="themeBtn" title="依會場燈光切換畫面深淺">☀ 明亮版</button>
   </div>
+  <div class="row">
+    <button id="backupOut">💾 匯出設定檔</button>
+    <button id="backupIn">📂 匯入設定檔</button>
+    <input type="file" id="backupFile" accept=".json,application/json" hidden>
+  </div>
+  <p id="backupStatus" aria-live="polite">設定檔含歌單、遊戲設定和自選轉球音檔，換電腦用。請自行保存，不要放到公開網站。</p>
   <h3>更正與重置</h3>
   <div class="row">
     <button id="undoBtn">復原上一個</button>
@@ -985,7 +999,12 @@ const TUNES = {
     [1046.5, 1], [987.77, .75], [880, .25], [783.99, 1.5], [698.46, .5], [659.25, 1], [587.33, 1], [523.25, 1.5],
     [783.99, .5], [880, 1.5], [880, .5], [987.77, 1.5], [987.77, .5]] }
 };
-const TUNE_SECONDS = 3; // 旋律長度，結尾的長音剛好落在轉球結束時
+const TUNE_SECONDS = 3; // 內建旋律長度，結尾的長音剛好落在轉球結束時
+const OWN_MAX_SECONDS = 10; // 自選音檔最長播這麼久
+const usingOwnTrack = () => state.spinTune === 'own' && Boolean(ownTrack);
+const OWN_FIXED_SECONDS = 5; // 「固定約 5 秒開球」用的時間
+const fixedReveal = () => state.ownReveal === 'fixed';
+const ownSeconds = () => Math.min(ownTrack.buffer.duration, fixedReveal() ? OWN_FIXED_SECONDS : OWN_MAX_SECONDS);
 let audio = null;
 
 function tone(freq, at, length, volume) {
@@ -1024,9 +1043,10 @@ const decodeAudio = bytes => new (window.OfflineAudioContext || window.webkitOff
 function playTune(key) {
   let at = audio.currentTime + .08;
   if (key === 'own' && ownTrack) {
-    const src = audio.createBufferSource(), gain = audio.createGain(), length = TUNE_SECONDS;
+    const src = audio.createBufferSource(), gain = audio.createGain(), length = ownSeconds();
+    const fadeOut = ownTrack.buffer.duration > length ? .6 : .04; // 整段播完；只有超過上限被截短時才明顯淡出
     src.buffer = ownTrack.buffer;
-    gain.gain.setValueAtTime(.8, at); gain.gain.setValueAtTime(.8, at + length - .35); gain.gain.linearRampToValueAtTime(0, at + length); // 結尾淡出
+    gain.gain.setValueAtTime(.8, at); gain.gain.setValueAtTime(.8, at + length - fadeOut); gain.gain.linearRampToValueAtTime(0, at + length);
     src.connect(gain).connect(audio.destination);
     src.start(at); src.stop(at + length);
     return at + length;
@@ -1040,30 +1060,32 @@ function playTune(key) {
   return at;
 }
 
-// 回傳轉球時間（毫秒）
-function spinSound() {
+// 回傳轉球時間（毫秒）。用自選音檔時，轉球＋過場滾動的時間配合開球時間：
+// 「音樂播完就開球」跟著音檔長度；「固定約 5 秒」不管音檔長短都在第 5 秒開球
+function spinSound(kind) {
   const Ctx = window.AudioContext || window.webkitAudioContext;
   if (!state.spinMusic || !Ctx) return 1800;
   audio ||= new Ctx();
   audio.resume();
-  return Math.round((playTune(state.spinTune) - audio.currentTime) * 1000);
+  let seconds = playTune(state.spinTune) - audio.currentTime;
+  if (!usingOwnTrack()) return Math.round(seconds * 1000);
+  if (fixedReveal()) seconds += OWN_FIXED_SECONDS - ownSeconds(); // 音檔比 5 秒短時，多等一下再開球
+  return Math.round(Math.max(1.2, seconds - rollSeconds(kind)) * 1000);
 }
 
 /* ---------- 動漫風滾球過場 ---------- */
-const CUT = { roll: 1.7, hold: 1.25, out: .35 }; // 秒
-const rollSeconds = kind => ROLLS[kind].roll || CUT.roll; // 少數滾法比較長
+const CUT = { roll: 3, hold: 1.25, out: .35 }; // 秒
+const ROLL_LIMITS = { min: 1.7, max: 4 }; // 「動畫配合音檔」時過場最短、最長
+// 過場秒數。勾了「動畫配合音檔」時：轉球約留 2 秒，其餘時間演過場；沒勾就是 3 秒
+function stretchedRoll() {
+  if (!state.ownStretch || !usingOwnTrack()) return null;
+  const reveal = fixedReveal() ? OWN_FIXED_SECONDS : ownSeconds();
+  return Math.min(ROLL_LIMITS.max, Math.max(ROLL_LIMITS.min, reveal - 2));
+}
+const rollSeconds = () => stretchedRoll() ?? CUT.roll;
 const clamp = v => Math.max(0, Math.min(1, v));
 const easeOut = v => 1 - (1 - v) ** 3;
 const backOut = v => 1 + 2.7 * (v - 1) ** 3 + 1.7 * (v - 1) ** 2;
-
-// 滾動路線：從遠方左側彈跳著衝到鏡頭前
-function ballAt(p) {
-  const e = easeOut(p);
-  const x = 500 + Math.sin(p * Math.PI * 2.1) * 330 * (1 - p);
-  const floor = 330 + 250 * e;
-  const hop = Math.abs(Math.sin(p * Math.PI * 3.5)) * 210 * (1 - p);
-  return { x, y: floor - hop, floor, r: 38 + 262 * p * p * (3 - 2 * p) };
-}
 
 function paintBall(g, x, y, r, color, angle, text, textScale = 1) {
   g.save(); g.translate(x, y);
@@ -1203,7 +1225,7 @@ function comicText(g, text, x, y, size, angle, scale = 1) {
   g.restore();
 }
 
-/* ---------- 多種滾法。每種只負責「滾動中」，最後都停在中央，接同一個揭曉畫面 ---------- */
+/* ---------- 過場共用的小工具和道具。每種劇情只負責揭曉前，最後都停在中央，接同一個揭曉畫面 ---------- */
 const lerp = (a, b, u) => a + (b - a) * u;
 
 function shadow(g, x, y, r, alpha = .44) {
@@ -1212,96 +1234,6 @@ function shadow(g, x, y, r, alpha = .44) {
 
 // 固定亂數：同一個 i 每次都一樣，粒子才不會亂閃
 const rnd = i => { const v = Math.sin(i * 127.1) * 43758.5453; return v - Math.floor(v); };
-
-/* B 天降彈跳：從天上掉下來彈三次，一次比一次靠近鏡頭 */
-const HOPS = [ // [到達時間, x, y, 半徑, 彈起高度]
-  [0, 360, -260, 90, 0], [.3, 330, 640, 105, 0], [.6, 680, 700, 170, 330], [.83, 390, 700, 235, 250], [1, 500, 590, 300, 130]
-];
-const LANDINGS = HOPS.slice(1, 4);
-function hopAt(p) {
-  const i = Math.max(1, HOPS.findIndex(h => h[0] >= p)), a = HOPS[i - 1], b = HOPS[i];
-  const u = clamp((p - a[0]) / (b[0] - a[0]));
-  const y = i === 1 ? lerp(a[2], b[2], u * u) : lerp(a[2], b[2], u) - 4 * b[4] * u * (1 - u);
-  return { x: lerp(a[1], b[1], u), y, r: lerp(a[3], b[3], u) };
-}
-
-function rollDrop(g, p, t, frame, color) {
-  // 舞台地板
-  g.strokeStyle = '#f3da9455'; g.lineWidth = 4;
-  for (let i = -6; i <= 6; i++) { g.beginPath(); g.moveTo(500 + i * 40, 620); g.lineTo(500 + i * 230, 1080); g.stroke(); }
-  for (const y of [620, 690, 790, 940]) { g.beginPath(); g.moveTo(0, y); g.lineTo(1000, y); g.stroke(); }
-  const b = hopAt(p);
-  let squash = 0;
-  LANDINGS.forEach(([at, x, y, r], k) => {
-    const since = (p - at) / .22;
-    if (Math.abs(p - at) < .045) squash = 1 - Math.abs(p - at) / .045;
-    if (since < 0 || since > 1) return;
-    g.strokeStyle = `rgba(255,236,180,${1 - since})`; g.lineWidth = 14 * (1 - since);
-    g.beginPath(); g.ellipse(x, y + r * .92, r * (1 + since * 1.8), r * (.22 + since * .35), 0, 0, Math.PI * 2); g.stroke();
-    for (let i = 0; i < 18; i++) { // 金粉
-      const a = Math.PI + rnd(i + k * 20) * Math.PI, d = (60 + rnd(i * 3 + k) * 230) * since;
-      g.fillStyle = `rgba(255,214,120,${1 - since})`;
-      g.beginPath(); g.arc(x + Math.cos(a) * (r + d), y + r * .9 + Math.sin(a) * d * .7 + since * since * 90, 5 + rnd(i) * 9, 0, Math.PI * 2); g.fill();
-    }
-    comicText(g, '咚！', [250, 770, 240][k], [300, 330, 230][k], 80 + k * 18, [-.2, .18, -.14][k], backOut(clamp(since * 3)));
-  });
-  const floorY = lerp(720, 880, p);
-  shadow(g, b.x, floorY, b.r * clamp(1 - (floorY - b.y - b.r) / 700), .4);
-  g.save();
-  g.translate(b.x, b.y + b.r); g.scale(1 + squash * .16, 1 - squash * .2); g.translate(-b.x, -(b.y + b.r)); // 落地壓扁
-  const left = (1 - p) ** 1.5;
-  paintBall3d(g, b.x, b.y, b.r, color, '?', -left * Math.PI * 4, Math.sin(p * 9) * .7 * (1 - p), left * 1.2);
-  g.restore();
-}
-
-/* C 急速煞車：橫向衝過頭，緊急煞住再滾回中央 */
-function sideAt(p) {
-  if (p < .46) { const u = p / .46; return { x: lerp(-330, 660, 1 - (1 - u) ** 1.5), lean: .1 * u, skid: 0, back: 0 }; }
-  if (p < .64) { const u = (p - .46) / .18; return { x: lerp(660, 715, easeOut(u)), lean: lerp(.1, -.3, easeOut(u)), skid: u, back: 0 }; }
-  const u = (p - .64) / .36;
-  return { x: lerp(715, 500, u * u * (3 - 2 * u)), lean: -.3 * Math.cos(u * Math.PI * 2.5) * (1 - u), skid: 0, back: u };
-}
-
-function rollBrake(g, p, t, frame, color) {
-  const b = sideAt(p), r = lerp(205, 300, clamp(p) ** 2), ground = 890;
-  const cy = lerp(ground - r, 590, clamp((p - .64) / .36));
-  g.fillStyle = '#d9b35c30'; g.fillRect(0, ground, 1000, 200);
-  g.fillStyle = '#f3da94'; g.fillRect(0, ground - 4, 1000, 8);
-  if (p < .46) { // 橫向速度線
-    for (let i = 0; i < 26; i++) {
-      const yy = 130 + rnd(i) * 800, len = 160 + rnd(i + 40) * 380, x = ((rnd(i + 9) * 1600 - t * 2600) % 1600 + 1600) % 1600 - 300;
-      g.fillStyle = `rgba(255,255,255,${.2 + rnd(i + 3) * .45})`; g.fillRect(x, yy, len, 3 + rnd(i + 5) * 8);
-    }
-    comicText(g, '咻～！', 700, 220, 105, -.12);
-  }
-  if (p >= .46) { // 煞車痕
-    g.strokeStyle = '#00000088'; g.lineWidth = 12;
-    for (const dy of [4, 30]) { g.beginPath(); g.moveTo(440, ground + dy); g.lineTo(lerp(480, 760, clamp((p - .46) / .18)), ground + dy); g.stroke(); }
-  }
-  shadow(g, b.x, ground + 8, r);
-  g.save(); g.translate(b.x, cy + r); g.transform(1, 0, b.lean, 1, 0, 0); g.translate(-b.x, -(cy + r)); // 身體前傾、後仰
-  paintBall3d(g, b.x, cy, r, color, '?', 0, (b.x - 500) / r * 2.6 * (p < .64 ? 1 : 1 - b.back), p < .46 ? -(b.x - 500) / 900 : 0);
-  g.restore();
-  if (b.skid) {
-    for (let i = 0; i < 12; i++) { // 煙塵
-      const u = (b.skid * 1.6 + rnd(i)) % 1;
-      g.fillStyle = `rgba(235,240,255,${.7 * (1 - u)})`;
-      g.beginPath(); g.arc(b.x + r * .55 + u * 190 * (.4 + rnd(i + 7)), ground - 15 - u * 130 * rnd(i + 11), 14 + u * 48, 0, Math.PI * 2); g.fill();
-    }
-    for (let i = 0; i < 14; i++) { // 火花
-      const a = -rnd(i + 30) * 1.2, d = 40 + ((b.skid * 2 + rnd(i)) % 1) * 210;
-      g.strokeStyle = '#ffd86b'; g.lineWidth = 6;
-      g.beginPath(); g.moveTo(b.x + r * .4 + Math.cos(a) * d, ground + Math.sin(a) * d); g.lineTo(b.x + r * .4 + Math.cos(a) * (d + 42), ground + Math.sin(a) * (d + 42)); g.stroke();
-    }
-    comicText(g, '吱——！', 330, 240 + Math.sin(t * 70) * 7, 125, -.14, backOut(clamp(b.skid * 3)));
-  } else if (b.back > .15) comicText(g, '嘿嘿…', 250, 240, 76, -.16);
-}
-
-/* D 聖誕雪坡：雪球越滾越大，最後雪殼炸開露出彩色球 */
-function snowAt(p) {
-  const e = p * p * (1.6 - .6 * p);
-  return { x: lerp(900, 500, e), y: lerp(250, 590, e) - Math.abs(Math.sin(p * Math.PI * 5)) * 34 * (1 - p), r: lerp(52, 305, e) };
-}
 
 function paintSnowball(g, x, y, r, spin, crack) {
   const body = g.createRadialGradient(x - r * .35, y - r * .4, r * .1, x, y, r);
@@ -1336,29 +1268,6 @@ function snowfall(g, t, count) {
   for (let i = 0; i < count; i++) { g.beginPath(); g.arc((rnd(i) * 1100 + Math.sin(t * 2 + i) * 22) % 1000, (rnd(i + 200) * 1080 + t * (90 + rnd(i + 4) * 150)) % 1080, 3 + rnd(i + 6) * 6, 0, Math.PI * 2); g.fill(); }
 }
 
-function rollSnow(g, p, t, frame, color) {
-  for (const [x, y, s] of [[110, 520, 1], [235, 470, .7], [905, 780, 1.15]]) { // 聖誕樹剪影
-    g.fillStyle = '#123f35';
-    for (let k = 0; k < 3; k++) { g.beginPath(); g.moveTo(x, y - (150 - k * 55) * s); g.lineTo(x + (55 + k * 22) * s, y - (50 - k * 55) * s); g.lineTo(x - (55 + k * 22) * s, y - (50 - k * 55) * s); g.fill(); }
-  }
-  g.beginPath(); g.moveTo(1000, 270); g.quadraticCurveTo(620, 720, 0, 900); g.lineTo(0, 1080); g.lineTo(1000, 1080); g.closePath();
-  const slope = g.createLinearGradient(0, 400, 0, 1080); slope.addColorStop(0, '#f4f9ff'); slope.addColorStop(1, '#9db4da');
-  g.fillStyle = slope; g.fill();
-  const b = snowAt(p);
-  for (let i = 1; i <= 16; i++) { // 滾過的雪痕與噴雪
-    const o = snowAt(clamp(p - i * .035));
-    g.fillStyle = '#b9ccea99'; g.beginPath(); g.ellipse(o.x, o.y + o.r * .92, o.r * .42, o.r * .13, -.35, 0, Math.PI * 2); g.fill();
-  }
-  paintSnowball(g, b.x, b.y, b.r, -((1 - p) ** 2) * Math.PI * 7, clamp((p - .84) / .16));
-  for (let i = 0; i < 22; i++) {
-    const u = (p * 6 + rnd(i)) % 1;
-    g.fillStyle = `rgba(255,255,255,${1 - u})`;
-    g.beginPath(); g.arc(b.x + b.r * (.2 + u * 1.3 * rnd(i + 13)), b.y + b.r * .85 - u * b.r * .9 * rnd(i + 17), (6 + rnd(i + 3) * 14) * (1 - u * .5), 0, Math.PI * 2); g.fill();
-  }
-  snowfall(g, t, 60);
-  if (p > .06) comicText(g, p < .84 ? '沙沙沙…' : '喀啦…！', 250 + Math.sin(frame) * 12, 210, 84, -.18);
-}
-
 // 雪殼碎片：揭曉時往四周飛散
 function snowBurst(g, hit) {
   const u = hit / .75;
@@ -1373,25 +1282,7 @@ function snowBurst(g, hit) {
   }
 }
 
-function rollRush(g, p, t, frame, color) {
-  // 金色滑道
-  g.beginPath(); g.moveTo(455, 330); g.lineTo(545, 330); g.lineTo(1060, 1080); g.lineTo(-60, 1080); g.closePath();
-  g.fillStyle = '#d9b35c38'; g.fill(); g.lineWidth = 7; g.strokeStyle = '#f3da94'; g.stroke();
-  const b = ballAt(p);
-  shadow(g, b.x, b.floor + b.r * .96, b.r);
-  for (let i = 3; i > 0; i--) { // 殘影
-    const o = ballAt(clamp(p - i * .045));
-    g.globalAlpha = .13 * (4 - i) * (1 - p);
-    g.beginPath(); g.arc(o.x, o.y, o.r, 0, Math.PI * 2); g.fillStyle = color; g.fill();
-  }
-  g.globalAlpha = 1;
-  // 朝鏡頭翻滾 3 圈，左右彈跳時跟著傾斜，停下時剛好正面朝前
-  const left = (1 - p) ** 2;
-  paintBall3d(g, b.x, b.y, b.r, color, '?', -left * Math.PI * 6, Math.sin(p * Math.PI * 4) * .55 * (1 - p), -(b.x - 500) / 330 * .8);
-  if (p > .08) comicText(g, '咕嚕咕嚕…', 270 + Math.sin(frame) * 14, 190 + Math.cos(frame * 2) * 10, 76, -.18);
-}
-
-/* 14 禮物盒開箱：盒子越晃越大力，蓋子彈開，球跳出來 */
+/* 劇情道具：禮物盒 */
 function giftBox(g, x, y, wobble, lidUp, glow) {
   g.save(); g.translate(x, y + 290); g.rotate(wobble); g.translate(0, -290);
   if (glow > 0) { // 盒口透出金光
@@ -1412,27 +1303,7 @@ function giftBox(g, x, y, wobble, lidUp, glow) {
   g.restore();
 }
 
-function rollGift(g, p, t, frame, color) {
-  const shaking = clamp(p / .55), open = clamp((p - .55) / .16), u = clamp((p - .6) / .4);
-  g.fillStyle = '#d9b35c26'; g.fillRect(0, 905, 1000, 175);
-  shadow(g, 500, 915, 290, .5);
-  const wobble = p < .55 ? Math.sin(t * (24 + shaking * 36)) * .02 * (1 + shaking * 6) : 0;
-  const hop = p < .55 ? Math.abs(Math.sin(t * 17)) * shaking * shaking * 46 : 0;
-  giftBox(g, 500, 620 - hop + u * u * 330, wobble, easeOut(open), p < .55 ? shaking * .45 : 1 - u * .7);
-  if (u > 0) {
-    const y = lerp(720, 590, u) - Math.sin(Math.PI * u) * 400;
-    for (let i = 0; i < 40; i++) { // 彩紙
-      const a = -Math.PI / 2 + (rnd(i) - .5) * 2.6, d = easeOut(u) * (240 + rnd(i + 3) * 480);
-      g.save(); g.translate(500 + Math.cos(a) * d, 660 + Math.sin(a) * d + u * u * 330); g.rotate(t * 9 * (rnd(i + 8) - .5) + i);
-      g.fillStyle = ['#f3da94', '#ffffff', '#e0526b', '#58b98a'][i % 4]; g.fillRect(-11, -5, 22, 10); g.restore();
-    }
-    paintBall3d(g, 500, y, lerp(110, 300, u), color, '?', -((1 - u) ** 2) * Math.PI * 4, 0, (1 - u) * .8);
-  }
-  if (p < .55) comicText(g, '喀噠喀噠…', 285 + Math.sin(t * 50) * 8 * shaking, 230, 84, -.16);
-  else if (p < .85) comicText(g, '啵！', 230, 260, 150, -.2, backOut(clamp((p - .55) / .12)));
-}
-
-/* 15 聖誕雪橇：雪橇飛過夜空，把球投下來 */
+/* 劇情道具：聖誕雪橇 */
 function sleigh(g, x, y, t) {
   g.save(); g.translate(x, y); g.rotate(.06 * Math.sin(t * 7));
   g.lineCap = 'round'; g.lineJoin = 'round';
@@ -1458,33 +1329,7 @@ function sleigh(g, x, y, t) {
   g.restore();
 }
 
-function rollSleigh(g, p, t, frame, color) {
-  g.fillStyle = '#fff2c4'; g.beginPath(); g.arc(790, 260, 105, 0, Math.PI * 2); g.fill();
-  for (let i = 0; i < 60; i++) { g.fillStyle = `rgba(255,255,255,${.35 + .6 * Math.abs(Math.sin(t * 3 + i))})`; g.beginPath(); g.arc(rnd(i) * 1000, rnd(i + 70) * 760, 2 + rnd(i + 2) * 3, 0, Math.PI * 2); g.fill(); }
-  for (const [x, w, top] of [[0, 260, 900], [230, 220, 955], [610, 200, 940], [790, 230, 885]]) { // 屋頂
-    g.fillStyle = '#0a1430'; g.beginPath(); g.moveTo(x, 1080); g.lineTo(x, top); g.lineTo(x + w / 2, top - 105); g.lineTo(x + w, top); g.lineTo(x + w, 1080); g.fill();
-    g.strokeStyle = '#eef5ff'; g.lineWidth = 15; g.beginPath(); g.moveTo(x, top); g.lineTo(x + w / 2, top - 105); g.lineTo(x + w, top); g.stroke();
-    g.fillStyle = '#f6c75f'; g.fillRect(x + w / 2 - 22, top + 20, 44, 52);
-  }
-  const sx = lerp(1240, -330, clamp(p / .78)), sy = 330 - Math.sin(clamp(p / .78) * Math.PI) * 90;
-  sleigh(g, sx, sy, t);
-  if (p >= .34) {
-    const u = clamp((p - .34) / .66), e = u * u;
-    const bounce = u > .8 ? -Math.sin((u - .8) / .2 * Math.PI) * 55 : 0;
-    const at = v => [lerp(590, 500, easeOut(v)), lerp(290, 590, v * v)];
-    for (let i = 1; i < 22; i++) { // 金色尾巴
-      const [x, y] = at(clamp(u - i * .028));
-      g.fillStyle = `rgba(255,218,125,${(1 - i / 22) * (1 - e)})`; g.beginPath(); g.arc(x + (rnd(i) - .5) * 50, y + (rnd(i + 5) - .5) * 50, 14 * (1 - i / 28), 0, Math.PI * 2); g.fill();
-    }
-    const [x, y] = at(u);
-    paintBall3d(g, x, y + bounce, lerp(34, 300, e), color, '?', ((1 - u) ** 2) * Math.PI * 5, (1 - u) * 1.1, -(1 - u) * .7);
-  }
-  snowfall(g, t, 36);
-  if (p < .4) comicText(g, '叮鈴叮鈴～', 330, 560, 90, -.12);
-  else if (p < .9) comicText(g, '接住喔！', 250, 270, 96, -.18, backOut(clamp((p - .4) / .12)));
-}
-
-/* 18 黑膠唱片：球跟著唱片轉，越轉越快，最後甩到鏡頭前 */
+/* 劇情道具：黑膠唱片 */
 function record(g, angle) {
   g.save(); g.translate(500, 775); g.scale(1, .42);
   g.fillStyle = '#00000066'; g.beginPath(); g.arc(0, 70, 455, 0, Math.PI * 2); g.fill();
@@ -1500,33 +1345,7 @@ function record(g, angle) {
   g.restore();
 }
 
-function discAt(p) {
-  const v = Math.min(p, .76) / .76, a = Math.PI * .5 - (1 - v ** 1.7) * Math.PI * 4; // 放開時剛好轉到最前面
-  const depth = (Math.sin(a) + 1) / 2, r = 70 + depth * 55 + v * 20;
-  return { x: 500 + Math.cos(a) * 310, y: 775 + Math.sin(a) * 130 - r * .8, r, a };
-}
-
-function rollVinyl(g, p, t, frame, color) {
-  record(g, t * (3 + p * 11));
-  g.strokeStyle = '#cfd6e6'; g.lineWidth = 16; g.lineCap = 'round'; g.beginPath(); g.moveTo(935, 470); g.lineTo(900, 640); g.lineTo(790, 735); g.stroke(); // 唱臂
-  g.fillStyle = '#d9b35c'; g.beginPath(); g.arc(935, 470, 38, 0, Math.PI * 2); g.fill();
-  for (let i = 0; i < 10; i++) { // 飛出的音符
-    const u = (t * .7 + rnd(i)) % 1;
-    g.fillStyle = `rgba(243,218,148,${1 - u})`; g.font = `700 ${46 + rnd(i + 4) * 40}px Georgia, serif`; g.textAlign = 'center';
-    g.fillText(i % 2 ? '♪' : '♫', 110 + rnd(i + 9) * 780 + Math.sin(t * 4 + i) * 30, 690 - u * 520);
-  }
-  const b = discAt(p), fly = clamp((p - .76) / .24), e = fly * fly * (3 - 2 * fly);
-  const x = lerp(b.x, 500, e), y = lerp(b.y, 590, e) - Math.sin(Math.PI * fly) * 150, r = lerp(b.r, 300, e);
-  if (!fly) shadow(g, b.x, b.y + b.r * .9, b.r, .55);
-  else for (let i = 3; i > 0; i--) { g.globalAlpha = .12 * (4 - i) * (1 - fly); g.fillStyle = color; g.beginPath(); g.arc(lerp(x, b.x, i * .16), lerp(y, b.y, i * .16), r * (1 - i * .14), 0, Math.PI * 2); g.fill(); }
-  g.globalAlpha = 1;
-  const left = (1 - clamp(p)) ** 1.6;
-  paintBall3d(g, x, y, r, color, '?', -left * Math.PI * 6, left * Math.PI * 4, 0);
-  if (p < .76) comicText(g, p < .4 ? '轉呀轉～' : '越轉越快！', 300 + Math.sin(frame) * 10, 240, 88, -.14);
-  else comicText(g, '咻！', 790, 270, 130, .18, backOut(clamp((p - .76) / .1)));
-}
-
-/* 20 香檳開瓶：瓶塞彈開，球隨著金色氣泡衝出來 */
+/* 劇情道具：香檳瓶和氣泡 */
 function bottle(g, x, y, tilt) {
   g.save(); g.translate(x, y + 420); g.rotate(tilt); g.translate(0, -420);
   const glass = g.createLinearGradient(-130, 0, 130, 0); glass.addColorStop(0, '#06291d'); glass.addColorStop(.35, '#1f6b4a'); glass.addColorStop(1, '#041b13');
@@ -1548,107 +1367,7 @@ function bubbles(g, cx, cy, spread, amount, t) {
   }
 }
 
-function rollChampagne(g, p, t, frame, color) {
-  const build = clamp(p / .46), u = clamp((p - .48) / .52), pop = clamp((p - .46) / .2);
-  const shake = p < .46 ? Math.sin(t * 55) * .012 * (1 + build * 4) : 0;
-  const by = 545 + u * u * 620;
-  bottle(g, 500, by, shake);
-  if (p < .46) {
-    for (let i = 0; i < 16; i++) { const v = (t * (1 + build * 2) + rnd(i)) % 1; g.strokeStyle = '#fff3c4aa'; g.lineWidth = 3; g.beginPath(); g.arc(500 + (rnd(i + 2) - .5) * 70, by + 300 - v * 290, 4 + rnd(i + 5) * 9, 0, Math.PI * 2); g.stroke(); }
-    g.fillStyle = '#c9a04f'; g.strokeStyle = '#06122e'; g.lineWidth = 6; g.beginPath(); g.rect(500 - 34, by - 52 - build * 20, 68, 58); g.fill(); g.stroke(); // 快彈出的瓶塞
-  } else {
-    g.save(); g.translate(500 - pop * 380, 480 - pop * 520); g.rotate(-pop * 9); g.fillStyle = '#c9a04f'; g.strokeStyle = '#06122e'; g.lineWidth = 6; g.beginPath(); g.rect(-34, -30, 68, 60); g.fill(); g.stroke(); g.restore();
-    bubbles(g, 500, Math.min(by, 900), 1.7 - u * .5, Math.round(80 * (1 - u * .55)), t);
-  }
-  if (u > 0) {
-    const y = lerp(520, 590, u) - Math.sin(Math.PI * u) * 330;
-    paintBall3d(g, 500, y, lerp(55, 300, u ** 1.3), color, '?', ((1 - u) ** 2) * Math.PI * 4, Math.sin(u * 7) * .6 * (1 - u), (1 - u) * .5);
-  }
-  if (p < .46) comicText(g, '嘶嘶嘶…', 240 + Math.sin(t * 60) * 7 * build, 260, 88, -.18);
-  else if (p < .86) comicText(g, '啵——！', 745, 250, 120, .18, backOut(clamp(pop * 1.6)));
-}
-
-/* 9 鋼琴跳鍵：每踩一個琴鍵就發出一個音 */
-const KEY_HOPS = [ // [到達時間, 第幾個白鍵, 唱名, 頻率]
-  [.14, 0, 'Do', 523.25], [.28, 2, 'Mi', 659.25], [.42, 4, 'Sol', 783.99], [.56, 6, 'Si', 987.77], [.7, 3, 'Fa', 698.46]
-];
-const keyX = i => 108 + i * 131;
-
-function piano(g, p) {
-  g.fillStyle = '#06122e'; g.fillRect(20, 790, 960, 290);
-  g.fillStyle = '#d9b35c'; g.fillRect(20, 790, 960, 16);
-  for (let i = 0; i < 7; i++) {
-    const hit = KEY_HOPS.find(h => h[1] === i && p >= h[0]), fresh = hit && p - hit[0] < .12;
-    const x = keyX(i) - 62, dy = fresh ? 22 : 0;
-    const key = g.createLinearGradient(0, 815, 0, 1040);
-    key.addColorStop(0, fresh ? '#fff2bd' : '#dfe3ee'); key.addColorStop(1, fresh ? '#e8b43f' : '#ffffff');
-    g.fillStyle = key; g.fillRect(x, 815 + dy, 124, 230); g.lineWidth = 5; g.strokeStyle = '#06122e'; g.strokeRect(x, 815 + dy, 124, 230);
-  }
-  g.fillStyle = '#0b0b14';
-  for (const i of [0, 1, 3, 4, 5]) g.fillRect(keyX(i) + 34, 812, 64, 130);
-}
-
-function pianoAt(p) {
-  const stops = [[0, -150, 380, 70], ...KEY_HOPS.map(([at, i], k) => [at, keyX(i), 0, 78 + k * 14]), [1, 500, 590, 300]];
-  stops.forEach(st => { if (!st[2]) st[2] = 820 - st[3]; });
-  const i = Math.max(1, stops.findIndex(st => st[0] >= p)), a = stops[i - 1], b = stops[i], u = clamp((p - a[0]) / (b[0] - a[0]));
-  const height = i === stops.length - 1 ? 330 : 250;
-  return { x: lerp(a[1], b[1], u), y: lerp(a[2], b[2], u) - 4 * height * u * (1 - u), r: lerp(a[3], b[3], u * u) };
-}
-
-function rollPiano(g, p, t, frame, color) {
-  for (let i = 0; i < 5; i++) { // 五線譜
-    g.strokeStyle = '#f3da9440'; g.lineWidth = 4; g.beginPath();
-    for (let x = 0; x <= 1000; x += 25) { const y = 330 + i * 42 + Math.sin(x / 150 + t * 3) * 26; x ? g.lineTo(x, y) : g.moveTo(x, y); }
-    g.stroke();
-  }
-  piano(g, p);
-  const b = pianoAt(p);
-  shadow(g, b.x, lerp(822, 905, clamp((p - .7) / .3)), b.r * .8, .35);
-  const left = (1 - p) ** 1.5;
-  paintBall3d(g, b.x, b.y, b.r, color, '?', -left * Math.PI * 4, (b.x - 500) / 330 * left * 2.4, 0);
-  KEY_HOPS.forEach(([at, i, word], k) => {
-    const since = (p - at) / .2;
-    if (since < 0 || since > 1) return;
-    g.globalAlpha = 1 - since * since;
-    comicText(g, `${word}♪`, keyX(i) * .8 + 100, 620 - since * 260 - k * 12, 78, (k % 2 ? .16 : -.16), backOut(clamp(since * 3)));
-    g.globalAlpha = 1;
-  });
-  if (p > .76) comicText(g, '鏘——！', 320, 240, 110, -.18, backOut(clamp((p - .76) / .12)));
-}
-
-/* 11 假動作：慢慢滾近、停住、倒退，然後突然撲到鏡頭前 */
-function feintAt(p) {
-  if (p < .4) { const u = easeOut(p / .4); return { r: lerp(45, 175, u), y: lerp(360, 640, u), step: 1 }; }
-  if (p < .55) return { r: 175, y: 640, step: 2, u: (p - .4) / .15 };
-  if (p < .74) { const u = easeOut((p - .55) / .19); return { r: lerp(175, 88, u), y: lerp(640, 450, u), step: 3, u }; }
-  if (p < .81) return { r: 88, y: 450, step: 4, u: (p - .74) / .07 };
-  const u = (p - .81) / .19;
-  return { r: u < .75 ? lerp(88, 352, (u / .75) ** 2) : lerp(352, 300, easeOut((u - .75) / .25)), y: lerp(450, 590, easeOut(u)), step: 5, u };
-}
-
-function rollFeint(g, p, t, frame, color) {
-  g.beginPath(); g.moveTo(455, 330); g.lineTo(545, 330); g.lineTo(1060, 1080); g.lineTo(-60, 1080); g.closePath();
-  g.fillStyle = '#d9b35c38'; g.fill(); g.lineWidth = 7; g.strokeStyle = '#f3da94'; g.stroke();
-  const b = feintAt(p);
-  const squish = b.step === 4 ? Math.sin(b.u * Math.PI) * .2 : 0; // 衝刺前先蹲一下
-  shadow(g, 500, b.y + b.r * .96, b.r);
-  const look = b.step === 2 ? Math.sin(b.u * Math.PI * 2) * .95 : 0;
-  const roll = b.step === 1 ? -((1 - p / .4) ** 2) * Math.PI * 4 : b.step === 3 ? b.u * Math.PI * 2 : b.step === 5 ? -((1 - b.u) ** 2) * Math.PI * 4 : 0;
-  g.save(); g.translate(500, b.y + b.r); g.scale(1 + squish, 1 - squish); g.translate(-500, -(b.y + b.r));
-  paintBall3d(g, 500, b.y, b.r, color, '?', roll, look, 0);
-  g.restore();
-  if (b.step === 1) comicText(g, '慢慢地…', 270, 230, 78, -.14);
-  else if (b.step === 2) comicText(g, '……？', 740, 260, 110, .14);
-  else if (b.step === 3) comicText(g, '掰掰～', 255 + Math.sin(t * 20) * 10, 240, 96, -.18);
-  else if (b.step === 4) comicText(g, '！', 500, 235, 190, 0, backOut(clamp(b.u * 2)));
-  else {
-    focusLines(g, 500, b.y, b.r + 70, 70, '#ffffffaa', frame);
-    comicText(g, '哇啊！', 270, 215, 135, -.2, backOut(clamp(b.u * 3)));
-  }
-}
-
-/* 17 聖誕樹燈道：沿著燈串一路滾下，經過的燈一顆顆亮起來 */
+/* 劇情道具：聖誕樹燈串 */
 const GARLAND = [[500, 215], [588, 380], [392, 500], [655, 660], [318, 845], [600, 935]];
 function garlandAt(v) {
   const k = Math.min(GARLAND.length - 2, Math.floor(v * (GARLAND.length - 1))), u = v * (GARLAND.length - 1) - k, a = GARLAND[k], b = GARLAND[k + 1];
@@ -1661,161 +1380,13 @@ function star(g, x, y, r, turn = 0) {
   g.closePath(); g.fill();
 }
 
-function rollTree(g, p, t, frame, color) {
-  g.fillStyle = '#5d3a1e'; g.fillRect(455, 940, 90, 110);
-  for (const [top, bottom, half] of [[560, 975, 420], [400, 775, 320], [265, 565, 225], [175, 390, 140]]) {
-    const leaf = g.createLinearGradient(500 - half, 0, 500 + half, 0); leaf.addColorStop(0, '#0e3b2b'); leaf.addColorStop(.5, '#1e6845'); leaf.addColorStop(1, '#0a2b20');
-    g.fillStyle = leaf; g.beginPath(); g.moveTo(500, top); g.lineTo(500 + half, bottom); g.quadraticCurveTo(500, bottom + 52, 500 - half, bottom); g.closePath(); g.fill();
-  }
-  g.save(); g.shadowColor = '#ffdd77'; g.shadowBlur = 40; g.fillStyle = '#ffe38c'; star(g, 500, 170, 52 + Math.sin(t * 12) * 5); g.restore();
-  g.strokeStyle = '#e8c466aa'; g.lineWidth = 5; g.beginPath();
-  for (let i = 0; i <= 60; i++) { const [x, y] = garlandAt(i / 60); i ? g.lineTo(x, y + 12) : g.moveTo(x, y + 12); }
-  g.stroke();
-  const travel = clamp(p / .76);
-  for (let i = 1; i < 30; i++) {
-    const v = i / 30, [x, y] = garlandAt(v), on = travel >= v, bulb = ['#ff5c6c', '#ffd45c', '#66e0a3', '#7fb6ff'][i % 4];
-    g.save(); if (on) { g.shadowColor = bulb; g.shadowBlur = 28; }
-    g.fillStyle = on ? bulb : '#5a6a66'; g.beginPath(); g.arc(x, y + 20, on ? 13 + Math.sin(t * 14 + i) * 2 : 10, 0, Math.PI * 2); g.fill(); g.restore();
-  }
-  const [gx, gy] = garlandAt(travel), small = lerp(38, 92, travel);
-  const fly = clamp((p - .76) / .24), e = fly * fly * (3 - 2 * fly);
-  const x = lerp(gx, 500, e), y = lerp(gy - small * .5, 590, e) - Math.sin(Math.PI * fly) * 190, r = lerp(small, 300, e);
-  const left = (1 - p) ** 1.5;
-  paintBall3d(g, x, y, r, color, '?', -left * Math.PI * 4, (x - 500) / 250 * (1 - e) * 1.6, left * 2);
-  snowfall(g, t, 34);
-  if (p < .76) comicText(g, '叮叮噹～', 225 + Math.sin(frame) * 10, 215, 80, -.18);
-  else comicText(g, '亮燈啦！', 745, 235, 104, .16, backOut(clamp((p - .76) / .12)));
-}
-
-/* 19 聚光燈尋球：燈光到處找，球一直閃躲，最後被照個正著 */
+/* 依時間點走位 */
 const track = (points, p) => {
   const i = Math.max(1, points.findIndex(q => q[0] >= p)), a = points[i - 1], b = points[i], u = clamp((p - a[0]) / (b[0] - a[0])), e = u * u * (3 - 2 * u);
   return a.slice(1).map((v, k) => lerp(v, b[k + 1], e));
 };
-const LIGHT = [[0, 150, 380, 170], [.18, 700, 640, 175], [.27, 770, 700, 175], [.45, 260, 660, 175], [.53, 230, 720, 175], [.66, 520, 400, 150], [.74, 500, 640, 170], [.82, 500, 600, 520], [1, 500, 590, 760]];
-const HIDER = [[0, 780, 760, 105], [.18, 760, 730, 105], [.27, 220, 740, 115], [.45, 245, 715, 115], [.53, 790, 560, 100], [.66, 780, 580, 100], [.74, 500, 690, 125], [.82, 500, 665, 140], [1, 500, 590, 300]];
 
-function rollSpotlight(g, p, t, frame, color) {
-  for (let i = 0; i < 9; i++) { // 舞台布幕
-    const fold = g.createLinearGradient(i * 112, 0, i * 112 + 112, 0); fold.addColorStop(0, '#3a0b1a'); fold.addColorStop(.5, '#8d1d33'); fold.addColorStop(1, '#3a0b1a');
-    g.fillStyle = fold; g.fillRect(i * 112, 0, 113, 830);
-  }
-  g.fillStyle = '#4a3116'; g.fillRect(0, 825, 1000, 255); g.fillStyle = '#d9b35c'; g.fillRect(0, 818, 1000, 10);
-  const [lx, ly, lr] = track(LIGHT, p), [x, y, r] = track(HIDER, p);
-  const moving = Math.abs(track(HIDER, clamp(p + .02))[0] - x) > 12;
-  shadow(g, x, lerp(870, 905, clamp((p - .8) / .2)), r);
-  if (moving) for (let i = 3; i > 0; i--) { const [ox, oy, or] = track(HIDER, clamp(p - i * .018)); g.globalAlpha = .12 * (4 - i); g.fillStyle = color; g.beginPath(); g.arc(ox, oy, or, 0, Math.PI * 2); g.fill(); }
-  g.globalAlpha = 1;
-  const settle = 1 - clamp((p - .8) / .2);
-  paintBall3d(g, x, y, r, color, '?', -(settle ** 2) * Math.PI * 2, (x - 500) / 160 * settle, 0);
-  const dark = g.createRadialGradient(lx, ly, lr * .72, lx, ly, lr * 1.12);
-  const depth = .94 * (1 - clamp((p - .82) / .16));
-  dark.addColorStop(0, 'rgba(2,4,14,0)'); dark.addColorStop(1, `rgba(2,4,14,${depth})`);
-  g.fillStyle = dark; g.fillRect(0, 0, 1000, 1080);
-  g.fillStyle = `rgba(255,236,170,${.13 * (1 - clamp((p - .82) / .12))})`; g.beginPath(); g.moveTo(480, -40); g.lineTo(520, -40); g.lineTo(lx + lr * .86, ly); g.lineTo(lx - lr * .86, ly); g.fill();
-  if (p < .27) comicText(g, '在哪裡？', 300, 215, 86, -.14);
-  else if (p < .53) comicText(g, '咻！躲開', 700, 235, 86, .14);
-  else if (p < .74) comicText(g, '又跑掉了…', 330, 215, 80, -.12);
-  else comicText(g, '抓到你了！', 330, 225, 100, -.16, backOut(clamp((p - .74) / .1)));
-}
-
-/* 6 雲霄飛車：慢慢爬上坡，停一下，再一路俯衝 */
-const COASTER = [[-170, 930], [110, 830], [250, 440], [400, 330], [520, 560], [640, 900], [860, 760], [1130, 480]];
-function coasterPoint(v) { // v：0～軌道段數，用平滑曲線串起各點
-  const n = COASTER.length - 1, i = Math.max(0, Math.min(n - 1, Math.floor(v))), u = v - i;
-  const q = k => COASTER[Math.max(0, Math.min(n, k))];
-  return [0, 1].map(d => {
-    const a = q(i - 1)[d], b = q(i)[d], c = q(i + 1)[d], e = q(i + 2)[d];
-    return .5 * (2 * b + (c - a) * u + (2 * a - 5 * b + 4 * c - e) * u * u + (3 * b - a - 3 * c + e) * u * u * u);
-  });
-}
-
-function rollCoaster(g, p, t, frame, color) {
-  g.strokeStyle = '#8a642e'; g.lineWidth = 9;
-  for (let v = .35; v < 7; v += .42) { // 支架
-    const [x, y] = coasterPoint(v);
-    g.beginPath(); g.moveTo(x, y + 14); g.lineTo(x, 1080); g.moveTo(x - 28, 1080); g.lineTo(x, Math.min(1060, y + 150)); g.lineTo(x + 28, 1080); g.stroke();
-  }
-  for (const [dy, w] of [[8, 13], [34, 8]]) { // 軌道
-    g.strokeStyle = '#f3da94'; g.lineWidth = w; g.beginPath();
-    for (let i = 0; i <= 120; i++) { const [x, y] = coasterPoint(i / 120 * 7); i ? g.lineTo(x, y + dy) : g.moveTo(x, y + dy); }
-    g.stroke();
-  }
-  let v, r;
-  if (p < .42) { const u = p / .42; v = lerp(.55, 2.9, u); r = lerp(58, 92, u); }
-  else if (p < .56) { const u = (p - .42) / .14; v = 2.9 + Math.sin(u * Math.PI) * .12 + u * .1; r = 92; }
-  else { const u = clamp((p - .56) / .26); v = lerp(3, 5.6, u * u); r = lerp(92, 135, u); }
-  const [tx, ty] = coasterPoint(v), fly = clamp((p - .82) / .18), e = fly * fly * (3 - 2 * fly);
-  const x = lerp(tx, 500, e), y = lerp(ty - r * .88, 590, e) - Math.sin(Math.PI * fly) * 150;
-  if (p > .6 && p < .86) for (let i = 4; i > 0; i--) { const [ox, oy] = coasterPoint(Math.max(3, v - i * .16)); g.globalAlpha = .1 * (5 - i); g.fillStyle = color; g.beginPath(); g.arc(ox, oy - r * .88, r * (1 - i * .08), 0, Math.PI * 2); g.fill(); }
-  g.globalAlpha = 1;
-  const left = (1 - p) ** 1.4;
-  paintBall3d(g, x, y, lerp(r, 300, e), color, '?', -left * Math.PI * 5, (x - 500) / 300 * (1 - e) * 2.2, left * 1.5);
-  if (p < .42) comicText(g, '喀啦喀啦…', 300 + Math.sin(frame * 3) * 8, 200, 80, -.12);
-  else if (p < .56) comicText(g, '要下去了…', 690, 220 + Math.sin(t * 60) * 6, 84, .12);
-  else if (p < .9) { comicText(g, '呀呼——！', 350, 230, 112, -.2, backOut(clamp((p - .56) / .1))); focusLines(g, x, y, r + 150, 50, '#ffffff77', frame); }
-}
-
-/* 10 彈珠台：撞到燈柱反彈，一路叮叮響 */
-const PIN_PATH = [[0, 1120, 130, 62], [.17, 335, 365, 72], [.34, 700, 515, 82], [.5, 320, 700, 94], [.66, 650, 335, 108], [.8, 500, 775, 128], [1, 500, 590, 300]];
-const BUMPERS = [[.17, 222, 335, '#e0526b'], [.34, 820, 500, '#4fbf8b'], [.5, 195, 728, '#6fa8ff'], [.66, 730, 232, '#ffcf55'], [.8, 500, 950, '#e0526b']];
-
-function rollPinball(g, p, t, frame, color) {
-  g.fillStyle = '#0a1230'; g.fillRect(70, 110, 860, 920);
-  g.lineWidth = 18; g.strokeStyle = '#d9b35c'; g.strokeRect(70, 110, 860, 920);
-  for (let i = 0; i < 44; i++) { // 邊框跑馬燈
-    const side = i < 22, k = i % 22, y = 140 + k * 41;
-    g.fillStyle = (i + frame) % 3 ? '#8a6a2e' : '#ffeaa6'; g.beginPath(); g.arc(side ? 96 : 904, y, 8, 0, Math.PI * 2); g.fill();
-  }
-  for (const [at, x, y, hue] of BUMPERS) {
-    const since = p - at, lit = since >= 0 && since < .13, grow = lit ? 1 + (1 - since / .13) * .24 : 1;
-    g.save(); if (lit) { g.shadowColor = hue; g.shadowBlur = 55; }
-    g.fillStyle = lit ? '#fff6d0' : '#1c2c5c'; g.beginPath(); g.arc(x, y, 66 * grow, 0, Math.PI * 2); g.fill();
-    g.lineWidth = 16; g.strokeStyle = hue; g.stroke(); g.fillStyle = hue; star(g, x, y, 34 * grow, lit ? since * 20 : 0); g.restore();
-    if (since >= 0 && since < .17) {
-      g.strokeStyle = `rgba(255,240,180,${1 - since / .17})`; g.lineWidth = 8; g.beginPath(); g.arc(x, y, 80 + since * 750, 0, Math.PI * 2); g.stroke();
-      comicText(g, '叮！', Math.max(190, Math.min(810, x + (x < 500 ? 110 : -110))), Math.max(190, y - 105), 82, x < 500 ? -.18 : .18, backOut(clamp(since * 18)));
-    }
-  }
-  const at = q => track(PIN_PATH, clamp(q));
-  const [x, y] = at(p), r = p < .8 ? at(p)[2] : lerp(128, 300, clamp((p - .8) / .2));
-  // 撞擊之間走直線，速度固定，反彈才俐落
-  const i = Math.max(1, PIN_PATH.findIndex(q => q[0] >= p)), a = PIN_PATH[i - 1], b = PIN_PATH[i], u = clamp((p - a[0]) / (b[0] - a[0]));
-  const bx = i < PIN_PATH.length - 1 ? lerp(a[1], b[1], u) : x, by = i < PIN_PATH.length - 1 ? lerp(a[2], b[2], u) : y - Math.sin(Math.PI * u) * 170;
-  for (let k = 5; k > 0; k--) { const [ox, oy] = at(p - k * .017); if (p < .8) { g.fillStyle = `rgba(255,225,140,${.1 * (6 - k)})`; g.beginPath(); g.arc(ox, oy, r * (.5 - k * .06), 0, Math.PI * 2); g.fill(); } }
-  const left = (1 - p) ** 1.4;
-  paintBall3d(g, bx, by, r, color, '?', -left * Math.PI * 6, (bx - 500) / 200 * left * 2, left * 2.5);
-}
-
-/* 12 走鋼索：搖搖晃晃，差點掉下去，最後被繩子彈到鏡頭前 */
-function ropeAt(p, t) {
-  if (p < .34) { const u = p / .34; return { x: lerp(120, 410, u), tilt: Math.sin(u * Math.PI * 5) * .12, dip: 55, word: 1 }; }
-  if (p < .62) { const u = (p - .34) / .28, sway = Math.sin(u * Math.PI * 4) * Math.sin(u * Math.PI); return { x: 410 + sway * 105, tilt: sway * .85, dip: 55 + Math.abs(sway) * 70, word: 2 }; }
-  if (p < .76) { const u = (p - .62) / .14; return { x: lerp(410, 500, easeOut(u)), tilt: 0, dip: 55, word: 3 }; }
-  const u = clamp((p - .76) / .11);
-  return { x: 500, tilt: 0, dip: p < .87 ? lerp(55, 260, easeOut(u)) : 260, word: 4 };
-}
-
-function rollRope(g, p, t, frame, color) {
-  for (let i = 0; i < 90; i++) { g.fillStyle = ['#ffd97a', '#ffffff', '#ff9d7a'][i % 3] + '99'; g.fillRect(rnd(i) * 1000, 880 + rnd(i + 40) * 190, 5 + rnd(i + 3) * 8, 7); } // 遠方燈火
-  for (const x of [55, 945]) { g.fillStyle = '#8a642e'; g.fillRect(x - 17, 560, 34, 520); g.fillStyle = '#f3da94'; g.fillRect(x - 55, 545, 110, 28); }
-  const b = ropeAt(p, t), r = 92, snap = clamp((p - .87) / .13);
-  const wire = snap ? 640 + 55 + Math.sin(snap * Math.PI * 7) * 190 * (1 - snap) - snap * 55 : 640 + b.dip;
-  g.strokeStyle = '#f3da94'; g.lineWidth = 11; g.beginPath(); g.moveTo(55, 560); g.quadraticCurveTo(b.x * .5 + 40, wire - 15, b.x, wire); g.quadraticCurveTo(b.x * .5 + 460, wire - 15, 945, 560); g.stroke();
-  const e = snap * snap * (3 - 2 * snap);
-  const x = lerp(b.x + Math.sin(b.tilt) * r * 1.5, 500, e), y = lerp(wire - Math.cos(b.tilt) * r - 6, 590, e) - Math.sin(Math.PI * snap) * 250, size = lerp(r, 300, e);
-  const walked = (1 - clamp(p / .76)) ;
-  paintBall3d(g, x, y, size, color, '?', -((1 - snap) ** 2) * (snap ? Math.PI * 4 : 0), -walked * 5 * (1 - e), -b.tilt * 1.1);
-  if (b.word === 2) {
-    for (let i = 0; i < 6; i++) { const u = (t * 2.4 + rnd(i)) % 1, side = i % 2 ? 1 : -1; g.fillStyle = `rgba(150,215,255,${1 - u})`; g.beginPath(); g.ellipse(x + side * (r + 25 + u * 90), y - 55 - Math.sin(u * 3) * 60, 11, 18, side * .7, 0, Math.PI * 2); g.fill(); }
-    comicText(g, '啊啊啊…！', 500 + Math.sin(t * 55) * 16, 250, 108, Math.sin(t * 20) * .13);
-  } else if (b.word === 1) comicText(g, '小心翼翼…', 300, 260, 82, -.12);
-  else if (b.word === 3) comicText(g, '呼～好險', 700, 260, 92, .12);
-  else if (snap) comicText(g, '彈——！', 335, 230, 125, -.2, backOut(clamp(snap * 3)));
-  else comicText(g, '咦？', 720, 270, 110, .16);
-}
-
-/* 16 煙囪驚喜：煙囪裡一路咕咚響，球掉進壁爐，揚起金粉滾出來 */
+/* 劇情道具：壁爐和煙塵 */
 function fireplace(g, t, shake) {
   g.fillStyle = '#5a1f24'; g.fillRect(0, 0, 1000, 880);
   for (let row = 0; row < 18; row++) for (let col = -1; col < 8; col++) { g.fillStyle = rnd(row * 9 + col + 3) > .5 ? '#7a2c30' : '#6b252b'; g.fillRect(col * 142 + (row % 2) * 71 + 4, row * 49 + 4, 134, 41); }
@@ -1840,29 +1411,7 @@ function puff(g, cx, cy, u) {
   }
 }
 
-function rollChimney(g, p, t, frame, color) {
-  const bumps = p < .46;
-  fireplace(g, t, bumps ? Math.max(0, Math.sin(p / .46 * Math.PI * 6)) : 0);
-  if (bumps) {
-    const u = p / .46, y = lerp(40, 430, u);
-    g.strokeStyle = '#ffe3a0'; g.lineWidth = 9; // 煙囪裡的震動往下移
-    for (let i = 1; i <= 3; i++) for (const side of [-1, 1]) { g.globalAlpha = 1 - i * .26; g.beginPath(); g.arc(500 + side * 20, y, 45 + i * 32 + Math.sin(t * 30) * 8, side > 0 ? -.55 : Math.PI - .55, side > 0 ? .55 : Math.PI + .55); g.stroke(); }
-    g.globalAlpha = 1;
-    for (let i = 0; i < 14; i++) { const v = (t * 1.7 + rnd(i)) % 1; g.fillStyle = `rgba(40,30,30,${1 - v})`; g.beginPath(); g.arc(360 + rnd(i + 8) * 280, 650 + v * 250, 5 + rnd(i + 1) * 11, 0, Math.PI * 2); g.fill(); }
-    comicText(g, '咕咚…咕咚…', 500 + Math.sin(frame * 5) * 14, 225, 86, Math.sin(frame * 2) * .06);
-    return;
-  }
-  const drop = clamp((p - .46) / .12), out = clamp((p - .66) / .34), e = out * out * (3 - 2 * out);
-  const dropY = drop < 1 ? lerp(560, 830, drop * drop) : 830 - Math.abs(Math.sin(clamp((p - .58) / .08) * Math.PI)) * 70;
-  const y = lerp(dropY, 590, e), r = lerp(92, 300, e);
-  shadow(g, 500, lerp(922, 905, e), r, .5);
-  paintBall3d(g, 500, y, r, color, '?', -((1 - p) ** 2) * Math.PI * 12 * (1 - e), Math.sin(out * Math.PI * 2) * .6 * (1 - out), (1 - drop) * 1.5);
-  if (p >= .58 && p < .92) puff(g, 500, 890, (p - .58) / .34);
-  if (p < .8) comicText(g, '砰！', 250, 280, 150, -.2, backOut(clamp((p - .56) / .1)));
-  else comicText(g, '聖誕快樂！', 500, 215, 100, -.08, backOut(clamp((p - .8) / .12)));
-}
-
-/* 5 S 形彎道：沿著蜿蜒滑道左右甩尾 */
+/* 劇情道具：S 形滑道路線 */
 const SNAKE = [[505, 215], [715, 330], [290, 475], [760, 655], [255, 850], [560, 1100]];
 function snakePoint(v) { // v：0～段數，平滑曲線
   const n = SNAKE.length - 1, i = Math.max(0, Math.min(n - 1, Math.floor(v))), u = v - i;
@@ -1873,151 +1422,876 @@ function snakePoint(v) { // v：0～段數，平滑曲線
   });
 }
 
-function rollSnake(g, p, t, frame, color) {
-  const edge = side => Array.from({ length: 101 }, (_, i) => { const [x, y] = snakePoint(i / 20); return [x + side * (16 + i * 1.5), y]; });
-  const left = edge(-1), right = edge(1);
-  g.beginPath(); left.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); [...right].reverse().forEach(([x, y]) => g.lineTo(x, y)); g.closePath();
-  g.fillStyle = '#d9b35c3d'; g.fill();
-  g.strokeStyle = '#f3da94'; g.lineWidth = 9;
-  for (const side of [left, right]) { g.beginPath(); side.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.stroke(); }
-  const go = clamp(p / .84), v = go * 4.15, [tx, ty] = snakePoint(v), [ax] = snakePoint(v + .22), bend = Math.max(-1, Math.min(1, (ax - tx) / 170));
-  const small = lerp(36, 150, go * go);
-  const fly = clamp((p - .84) / .16), e = fly * fly * (3 - 2 * fly);
-  const x = lerp(tx, 500, e), y = lerp(ty - small * .75, 590, e) - Math.sin(Math.PI * fly) * 120, r = lerp(small, 300, e);
-  shadow(g, x, lerp(ty + small * .15, 905, e), r, .42);
-  const turning = Math.abs(bend) < .45 && p > .1 && p < .8;
-  if (turning) for (let i = 0; i < 16; i++) { // 甩尾火花
-    const u = (t * 3.5 + rnd(i)) % 1, side = tx > 500 ? 1 : -1;
-    g.strokeStyle = `rgba(255,216,107,${1 - u})`; g.lineWidth = 6; g.beginPath();
-    const sx = x + side * (r * .75 + u * 150 * rnd(i + 3)), sy = y + r * .75 - u * 120 * rnd(i + 9);
-    g.moveTo(sx, sy); g.lineTo(sx + side * 36, sy - 12); g.stroke();
-  }
-  const rest = (1 - p) ** 1.4;
-  paintBall3d(g, x, y, r, color, '?', -rest * Math.PI * 6, bend * 1.1 * (1 - e), -bend * .55 * (1 - e));
-  if (p < .84) comicText(g, tx > 500 ? '右甩～！' : '左甩～！', tx > 500 ? 285 : 710, 235, 92, tx > 500 ? -.18 : .18);
-  else comicText(g, '衝線啦！', 300, 235, 110, -.16, backOut(clamp((p - .84) / .1)));
-}
+/* ---------- 20 種過場劇情 ---------- */
+// 每種約 3 秒、分三段劇情。時間以秒寫，過場時間改變時整段按比例調整。
+// paint(g, p, t, frame, color)：p 是 0～1 的進度；最後一格球要停在 (500, 590)、半徑 300、正面朝前。
+const STORY = (() => {
+  const LENGTH = 3; // 秒。下面的時間點都用秒寫
 
-/* 7 樓梯咚咚：沿紅毯樓梯一階一階跳下來 */
-const STAIRS = [[170, 390], [350, 505], [535, 625], [725, 750]]; // [中心 x, 階面 y]
-const STAIR_HOPS = [[0, -90, 200, 55], [.17, 170, 390, 65], [.33, 350, 505, 80], [.49, 535, 625, 96], [.65, 725, 750, 114], [.8, 520, 945, 142]]; // [時間, x, 落點 y, 半徑]
+  // 從 a 拋到 b，height 是中途多拱起的高度；a、b = [x, y, 半徑]
+  const toss = (u, a, b, height) => [lerp(a[0], b[0], u), lerp(a[1], b[1], u) - 4 * height * u * (1 - u), lerp(a[2], b[2], u)];
+  const span = (s, from, to) => clamp((s - from) / (to - from));
+  const pressed = (s, times, width = .09) => Math.max(0, ...times.map(at => 1 - Math.abs(s - at) / width));
 
-function rollStairs(g, p, t, frame, color) {
-  g.fillStyle = '#3a2412'; g.fillRect(0, 945, 1000, 135);
-  STAIRS.forEach(([x, y], i) => {
-    const since = p - STAIR_HOPS[i + 1][0], lit = since >= 0 && since < .14, w = 190 + i * 12;
-    g.fillStyle = '#b8a37c'; g.fillRect(x - w / 2, y + 22, w, 945 - y);
-    g.fillStyle = lit ? '#fff0b8' : '#efe3c4'; g.fillRect(x - w / 2 - 12, y, w + 24, 28);
-    g.fillStyle = '#a3203a'; g.fillRect(x - w * .28, y + 28, w * .56, 917 - y); // 紅毯
-    g.fillStyle = '#d9b35c'; g.fillRect(x - w * .28, y + 28, 9, 917 - y); g.fillRect(x + w * .28 - 9, y + 28, 9, 917 - y);
-    if (lit) { g.strokeStyle = `rgba(255,236,180,${1 - since / .14})`; g.lineWidth = 12; g.beginPath(); g.ellipse(x, y + 5, 90 + since * 900, 20 + since * 190, 0, 0, Math.PI * 2); g.stroke(); }
-  });
-  const last = STAIR_HOPS.at(-1);
-  let x, y, r, squash = 0;
-  if (p <= last[0]) {
-    const i = Math.max(1, STAIR_HOPS.findIndex(h => h[0] >= p)), a = STAIR_HOPS[i - 1], b = STAIR_HOPS[i], u = clamp((p - a[0]) / (b[0] - a[0]));
-    r = lerp(a[3], b[3], u); x = lerp(a[1], b[1], u); y = lerp(a[2] - a[3], b[2] - b[3], u) - Math.sin(Math.PI * u) * 130;
-  } else {
-    const u = clamp((p - last[0]) / (1 - last[0]));
-    r = lerp(last[3], 300, u); x = lerp(last[1], 500, u); y = lerp(last[2] - last[3], 590, u) - Math.sin(Math.PI * u) * 260;
-  }
-  STAIR_HOPS.slice(1).forEach(([at, hx, hy], k) => {
-    if (Math.abs(p - at) < .035) squash = 1 - Math.abs(p - at) / .035;
-    const since = (p - at) / .18;
-    if (since >= 0 && since <= 1) comicText(g, k === 4 ? '咚咚！' : '咚！', Math.min(790, hx + 175), Math.max(200, hy - 170), 62 + k * 12, k % 2 ? .18 : -.18, backOut(clamp(since * 4)));
-  });
-  g.save(); g.translate(x, y + r); g.scale(1 + squash * .17, 1 - squash * .2); g.translate(-x, -(y + r));
-  const rest = (1 - p) ** 1.4;
-  paintBall3d(g, x, y, r, color, '?', -rest * Math.PI * 4, (x - 500) / 300 * rest * 1.5, rest * 2.2);
-  g.restore();
-}
-
-/* 8 彈簧床：越彈越高，飛出畫面，再從天而降 */
-const SPRING = [[0, 90, 105], [.17, 718, 110], [.35, 380, 122], [.51, 718, 135], [.66, -380, 145]]; // [時間, 球心 y, 半徑]；y=718 是踩到床面
-
-function rollTrampoline(g, p, t, frame, color) {
-  const press = Math.max(0, ...[.17, .51].map(at => 1 - Math.abs(p - at) / .065));
-  const bed = 840, sag = press * 120;
-  g.strokeStyle = '#cfd6e6'; g.lineWidth = 18; g.lineCap = 'round';
-  for (const x of [150, 330, 670, 850]) { g.beginPath(); g.moveTo(x, bed); g.lineTo(x + (x < 500 ? -35 : 35), 1010); g.stroke(); }
-  g.strokeStyle = '#10142e'; g.lineWidth = 34; g.beginPath(); g.moveTo(120, bed); g.quadraticCurveTo(500, bed + sag * 2, 880, bed); g.stroke();
-  g.strokeStyle = '#f3da94'; g.lineWidth = 8; g.beginPath(); g.moveTo(120, bed - 15); g.quadraticCurveTo(500, bed - 15 + sag * 2, 880, bed - 15); g.stroke();
-  g.fillStyle = '#e0526b'; g.fillRect(95, bed - 24, 70, 48); g.fillRect(835, bed - 24, 70, 48);
-  if (p < .66) {
-    const i = Math.max(1, SPRING.findIndex(h => h[0] >= p)), a = SPRING[i - 1], b = SPRING[i], u = clamp((p - a[0]) / (b[0] - a[0]));
-    const falling = b[1] > a[1], y = lerp(a[1], b[1], falling ? u * u : 1 - (1 - u) ** 2) + sag * .75, r = lerp(a[2], b[2], u);
-    const x = 500 + Math.sin(p * 11) * 45;
-    shadow(g, x, bed + sag + 20, r * (1 - clamp((718 - y) / 800)), .4);
-    if (!falling) for (let k = 3; k > 0; k--) { g.globalAlpha = .1 * (4 - k); g.fillStyle = color; g.beginPath(); g.arc(x, y + k * 62, r * (1 - k * .1), 0, Math.PI * 2); g.fill(); }
-    g.globalAlpha = 1;
-    g.save(); g.translate(x, y + r); g.scale(1 + press * .24, 1 - press * .24); g.translate(-x, -(y + r));
-    paintBall3d(g, x, y, r, color, '?', p * 11, Math.sin(p * 8) * .7, p * 4);
+  // 落地壓扁
+  function ball(g, x, y, r, color, roll, yaw, tilt, squash = 0) {
+    g.save(); g.translate(x, y + r); g.scale(1 + squash * .24, 1 - squash * .26); g.translate(-x, -(y + r));
+    paintBall3d(g, x, y, r, color, '?', roll, yaw, tilt);
     g.restore();
-    comicText(g, p < .35 ? '咚～～' : '再高一點！', p < .35 ? 250 : 270, 240, 92, -.16);
-  } else if (p < .79) {
-    for (let k = 0; k < 8; k++) { const u = (t * 2 + rnd(k)) % 1; g.fillStyle = `rgba(255,236,170,${1 - u})`; star(g, 320 + rnd(k + 4) * 360, 140 + u * 150, 12 + rnd(k) * 14, u * 5); }
-    comicText(g, '飛出去了？！', 500 + Math.sin(frame * 3) * 12, 450, 108, -.06, backOut(clamp((p - .66) / .08)));
-  } else {
-    const u = clamp((p - .79) / .21), y = u < .78 ? lerp(-340, 640, (u / .78) ** 2) : lerp(640, 590, easeOut((u - .78) / .22)), r = lerp(150, 300, easeOut(u));
-    focusLines(g, 500, 590, 390, 60, '#ffffff66', frame);
-    shadow(g, 500, 910, r * u, .45);
-    paintBall3d(g, 500, y, r, color, '?', -((1 - u) ** 2) * Math.PI * 4, 0, (1 - u) * 1.2);
-    comicText(g, '回來啦！', 280, 225, 112, -.18, backOut(clamp(u * 3)));
   }
-}
 
-/* 13 迴力鏢：飛出畫面，繞一大圈又飛回來 */
-const BOOMERANG = [[0, 500, 640, 70], [.13, 760, 560, 105], [.27, 1250, 390, 130], [.42, -330, 250, 45], [.56, 150, 300, 62], [.68, 520, 215, 80], [.78, 815, 390, 112], [.88, 660, 700, 185], [1, 500, 590, 300]];
-function boomerangAt(p) { // .27～.42 之間球在畫面外繞到另一邊
-  if (p > .27 && p < .42) return null;
-  const part = p <= .27 ? BOOMERANG.slice(0, 3) : BOOMERANG.slice(3);
-  const i = Math.max(1, part.findIndex(q => q[0] >= p)), a = part[i - 1], b = part[i], u = clamp((p - a[0]) / (b[0] - a[0]));
-  const q = k => part[Math.max(0, Math.min(part.length - 1, k))];
-  return [1, 2, 3].map(d => {
-    const w = q(i - 2)[d], x = a[d], y = b[d], z = q(i + 1)[d];
-    return .5 * (2 * x + (y - w) * u + (2 * w - 5 * x + 4 * y - z) * u * u + (3 * x - w - 3 * y + z) * u * u * u);
+  function impact(g, x, y, s, at, size, hue = '255,236,180') {
+    const u = (s - at) / .42;
+    if (u < 0 || u > 1) return;
+    g.strokeStyle = `rgba(${hue},${1 - u})`; g.lineWidth = 16 * (1 - u) + 2;
+    g.beginPath(); g.ellipse(x, y, size * (.6 + u * 2), size * (.14 + u * .42), 0, 0, Math.PI * 2); g.stroke();
+    for (let i = 0; i < 16; i++) {
+      const a = Math.PI + rnd(i + at * 31) * Math.PI, d = (40 + rnd(i * 3 + 1) * size * 1.7) * easeOut(u);
+      g.fillStyle = `rgba(${hue},${1 - u})`;
+      g.beginPath(); g.arc(x + Math.cos(a) * (size * .5 + d), y + Math.sin(a) * d * .75 + u * u * 70, 4 + rnd(i) * 9, 0, Math.PI * 2); g.fill();
+    }
+  }
+
+  // 一段時間內顯示的漫畫字
+  function say(g, s, from, to, text, x, y, size, angle = -.14, jitter = 0) {
+    if (s < from || s >= to) return;
+    // 太寬的字自動往畫面中間靠，不會被畫框切掉
+    g.font = `900 ${size}px "PingFang TC", "Noto Sans TC", sans-serif`;
+    const half = g.measureText(text).width / 2 + size * .2, room = 72 + half;
+    const cx = room > 500 ? 500 : Math.max(room, Math.min(1000 - room, x));
+    comicText(g, text, cx + Math.sin(s * 70) * jitter, y + Math.cos(s * 57) * jitter * .6, size, angle, backOut(clamp((s - from) / .14)));
+  }
+
+  function jolt(g, s, times, power = 20) {
+    const k = Math.max(0, ...times.map(at => s >= at && s < at + .18 ? 1 - (s - at) / .18 : 0));
+    g.translate(Math.sin(s * 130) * k * power * .6, Math.cos(s * 97) * k * power);
+  }
+
+  function speedStreaks(g, t, direction, alpha = .6) {
+    for (let i = 0; i < 30; i++) {
+      const y = 110 + rnd(i) * 860, len = 150 + rnd(i + 40) * 380, x = ((rnd(i + 9) * 1600 - direction * t * 3000) % 1600 + 1600) % 1600 - 300;
+      g.fillStyle = `rgba(255,255,255,${alpha * (.3 + rnd(i + 3) * .7)})`; g.fillRect(x, y, len, 3 + rnd(i + 5) * 8);
+    }
+  }
+
+  /* 2 天降彈跳：三連彈 → 彈飛不見、地上影子越來越大 → 重重砸下，地板裂開再彈向鏡頭 */
+  function drop(g, p, t, frame, color) {
+    const s = p * LENGTH;
+    jolt(g, s, [2.22], 38);
+    g.strokeStyle = '#f3da9455'; g.lineWidth = 4;
+    for (let i = -6; i <= 6; i++) { g.beginPath(); g.moveTo(500 + i * 40, 620); g.lineTo(500 + i * 230, 1080); g.stroke(); }
+    for (const y of [620, 690, 790, 940]) { g.beginPath(); g.moveTo(0, y); g.lineTo(1000, y); g.stroke(); }
+
+    if (s >= 2.22) { // 地板裂痕
+      g.strokeStyle = '#06122e'; g.lineWidth = 9; g.lineCap = 'round';
+      for (let i = 0; i < 9; i++) {
+        let x = 500, y = 860, a = i * .7 + .2;
+        g.beginPath(); g.moveTo(x, y);
+        for (let k = 0; k < 4; k++) { a += (rnd(i * 7 + k) - .5) * .9; const d = 85 * easeOut(span(s, 2.22, 2.4)); x += Math.cos(a) * d; y += Math.sin(a) * d * .38; g.lineTo(x, y); }
+        g.stroke();
+      }
+    }
+
+    const hits = [[.4, 270, 640, 105], [.82, 720, 690, 130], [1.2, 400, 730, 155]];
+    let pos = null;
+    if (s < .4) { const u = s / .4; pos = [lerp(180, 270, u), lerp(-160, 640, u * u), lerp(80, 105, u)]; }
+    else if (s < .82) pos = toss(span(s, .4, .82), [270, 640, 105], [720, 690, 130], 260);
+    else if (s < 1.2) pos = toss(span(s, .82, 1.2), [720, 690, 130], [400, 730, 155], 220);
+    else if (s < 1.5) { const u = span(s, 1.2, 1.5); pos = [lerp(400, 500, u), lerp(730, -360, easeOut(u)), lerp(155, 120, u)]; }
+    else if (s >= 2.02 && s < 2.22) { const u = span(s, 2.02, 2.22); pos = [500, lerp(-300, 660, u * u), lerp(190, 205, u)]; }
+    else if (s >= 2.22) { const u = span(s, 2.22, LENGTH); pos = toss(u, [500, 660, 205], [500, 590, 300], 250 * (1 - u * .2)); }
+
+    hits.forEach(([at, x, y, r]) => impact(g, x, y + r * .92, s, at, r));
+    impact(g, 500, 868, s, 2.22, 270, '255,214,120');
+    impact(g, 500, 868, s, 2.32, 200);
+
+    if (s >= 1.5 && s < 2.22) { // 彈飛了，只剩影子越來越大
+      const u = span(s, 1.5, 2.22);
+      shadow(g, 500, 868, 40 + u * u * 280, .25 + u * .45);
+      if (s > 1.95) focusLines(g, 500, 700, 430 - u * 150, 54, '#ffffff66', frame);
+    } else if (pos) shadow(g, pos[0], lerp(740, 900, span(s, 0, 2.6)), pos[2] * clamp(1 - (800 - pos[1]) / 900), .4);
+
+    if (pos) {
+      const left = 1 - p, spin = s >= 2.22 ? (1 - span(s, 2.22, LENGTH)) ** 2 : 1;
+      ball(g, pos[0], pos[1], pos[2], color, -spin * left * Math.PI * 7, Math.sin(s * 5) * .6 * left, spin * left * 1.6, pressed(s, [.4, .82, 1.2, 2.24]));
+    }
+    say(g, s, .4, .78, '咚！', 270, 300, 92, -.2);
+    say(g, s, .82, 1.18, '咚！咚！', 720, 300, 100, .18);
+    say(g, s, 1.22, 1.55, '咻——！', 700, 250, 110, .14);
+    say(g, s, 1.62, 2.0, '咦？人呢？', 500, 320, 100, -.05);
+    say(g, s, 2.0, 2.22, '上、上面！', 340, 300, 100, -.14, 9);
+    say(g, s, 2.24, 2.9, '轟——！', 370, 250, 118, -.14, s < 2.45 ? 10 : 0);
+  }
+
+  /* 3 急速煞車：衝過頭飛出畫面 → 掉頭又衝過頭 → 長長煞車停在邊緣，晃一晃再得意滾回來 */
+  function brake(g, p, t, frame, color) {
+    const s = p * LENGTH, ground = 890;
+    g.fillStyle = '#d9b35c30'; g.fillRect(0, ground, 1000, 200);
+    g.fillStyle = '#f3da94'; g.fillRect(0, ground - 4, 1000, 8);
+    const marks = [[.78, 1.02, 120, 700], [1.45, 2.0, 120, 740]];
+    g.strokeStyle = '#00000099'; g.lineWidth = 13;
+    if (s > 1.45) for (const dy of [6, 34]) { g.beginPath(); g.moveTo(130, ground + dy); g.lineTo(lerp(130, 760, easeOut(span(s, 1.45, 2.0))), ground + dy); g.stroke(); }
+
+    let x = null, r = 190, lean = 0, tilt = 0, yaw = 0, skid = 0;
+    if (s < .5) { const u = s / .5; x = lerp(-320, 1330, u); r = 170; lean = .22; yaw = x / 110; speedStreaks(g, t, 1); }
+    else if (s >= .68 && s < 1.12) { const u = span(s, .68, 1.12); x = lerp(1330, -340, u); r = 215; lean = -.22; yaw = x / 140; speedStreaks(g, t, -1); }
+    else if (s >= 1.28 && s < 1.5) { const u = span(s, 1.28, 1.5); x = lerp(-320, 380, u); r = 235; lean = .16; yaw = (x - 770) / 190; speedStreaks(g, t, 1); }
+    else if (s >= 1.5 && s < 2.0) { const u = easeOut(span(s, 1.5, 2.0)); x = lerp(380, 770, u); r = lerp(235, 248, u); lean = -.34 * Math.min(1, u * 2); yaw = (x - 770) / 190; skid = span(s, 1.5, 2.0); }
+    else if (s >= 2.0 && s < 2.42) { const u = span(s, 2.0, 2.42), wobble = Math.sin(u * Math.PI * 4) * (1 - u * .5); x = 770 + wobble * 55; r = 248; tilt = -wobble * .55; lean = -wobble * .14; }
+    else if (s >= 2.42) { const u = span(s, 2.42, LENGTH), e = u * u * (3 - 2 * u); x = lerp(770, 500, e); r = lerp(248, 300, e); yaw = (x - 500) / 300 * 2.6; }
+
+    if (s >= .5 && s < .68) say(g, s, .5, .68, '欸？！', 790, 420, 110, .16);
+    if (x !== null) {
+      const y = s >= 2.42 ? lerp(ground - 258, 590, span(s, 2.42, LENGTH)) : ground - r - 10;
+      shadow(g, x, ground + 8, r);
+      if (s < 1.5) for (let k = 3; k > 0; k--) { g.globalAlpha = .1 * (4 - k); g.fillStyle = color; g.beginPath(); g.arc(x - Math.sign(lean) * k * 105, y, r * (1 - k * .1), 0, Math.PI * 2); g.fill(); }
+      g.globalAlpha = 1;
+      g.save(); g.translate(x, y + r); g.transform(1, 0, lean, 1, 0, 0); g.translate(-x, -(y + r));
+      paintBall3d(g, x, y, r, color, '?', 0, yaw, tilt);
+      g.restore();
+      if (skid) {
+        for (let i = 0; i < 16; i++) {
+          const u = (skid * 2.4 + rnd(i)) % 1;
+          g.fillStyle = `rgba(235,240,255,${.75 * (1 - u)})`;
+          g.beginPath(); g.arc(x + r * .5 + u * 220 * (.35 + rnd(i + 7)), ground - 15 - u * 170 * rnd(i + 11), 16 + u * 62, 0, Math.PI * 2); g.fill();
+        }
+        g.strokeStyle = '#ffd86b'; g.lineWidth = 7;
+        for (let i = 0; i < 20; i++) { const a = -rnd(i + 30) * 1.3, d = 40 + ((skid * 3 + rnd(i)) % 1) * 260; g.beginPath(); g.moveTo(x + r * .35 + Math.cos(a) * d, ground + Math.sin(a) * d); g.lineTo(x + r * .35 + Math.cos(a) * (d + 50), ground + Math.sin(a) * (d + 50)); g.stroke(); }
+      }
+      if (s >= 2.0 && s < 2.42) for (let i = 0; i < 5; i++) { const u = (s * 2.6 + rnd(i)) % 1; g.fillStyle = `rgba(150,215,255,${1 - u})`; g.beginPath(); g.ellipse(x - r - 20 - u * 80, y - 120 + i * 42, 11, 19, -.7, 0, Math.PI * 2); g.fill(); }
+    }
+    say(g, s, .08, .46, '咻～！', 700, 230, 112);
+    say(g, s, .72, 1.1, '又衝過頭！', 330, 250, 108, .12);
+    say(g, s, 1.5, 2.0, '吱——！', 360, 250, 120, -.14, 9);
+    say(g, s, 2.04, 2.42, '好、好險…', 300, 270, 96, -.1, 4);
+    say(g, s, 2.5, 2.98, '我回來啦～', 300, 230, 98, -.16);
+  }
+
+  /* 7 樓梯咚咚：規矩地跳兩階 → 一個踩空，哎呀呀一路翻滾下樓 → 摔到彈簧墊上彈向鏡頭 */
+  const FLIGHT = [[150, 330], [290, 430], [430, 530], [570, 630], [710, 730]];
+  function stairs(g, p, t, frame, color) {
+    const s = p * LENGTH, bumps = [1.3, 1.5, 1.68, 1.84];
+    jolt(g, s, [2.24], 22);
+    g.fillStyle = '#3a2412'; g.fillRect(0, 945, 1000, 135);
+    const lights = [.42, .86, 1.3, 1.5, 1.68];
+    FLIGHT.forEach(([x, y], i) => {
+      const lit = s >= lights[i] && s < lights[i] + .22;
+      g.fillStyle = '#b8a37c'; g.fillRect(x - 78, y + 22, 156, 945 - y);
+      g.fillStyle = lit ? '#fff0b8' : '#efe3c4'; g.fillRect(x - 90, y, 180, 28);
+      g.fillStyle = '#a3203a'; g.fillRect(x - 46, y + 28, 92, 917 - y);
+      g.fillStyle = '#d9b35c'; g.fillRect(x - 46, y + 28, 9, 917 - y); g.fillRect(x + 37, y + 28, 9, 917 - y);
+    });
+    const press = pressed(s, [2.24], .12); // 彈簧墊
+    g.strokeStyle = '#cfd6e6'; g.lineWidth = 9;
+    g.beginPath(); for (let i = 0; i <= 10; i++) { const x = 848 + (i % 2) * 90, y = lerp(945, 872 + press * 45, i / 10); i ? g.lineTo(x, y) : g.moveTo(x, y); } g.stroke();
+    g.fillStyle = '#e0526b'; g.fillRect(820, 850 + press * 45, 150, 26);
+
+    const R = 72, on = i => [FLIGHT[i][0], FLIGHT[i][1] - R, R];
+    let pos, roll = 0, yaw = 0, tilt = 0;
+    if (s < .42) pos = toss(s / .42, [-110, 150, R], on(0), 70);
+    else if (s < .86) pos = toss(span(s, .42, .86), on(0), on(1), 150);
+    else if (s < 1.3) pos = toss(span(s, .86, 1.3), on(1), on(2), 165);
+    else if (s < 1.5) pos = toss(span(s, 1.3, 1.5), on(2), on(3), 60);
+    else if (s < 1.68) pos = toss(span(s, 1.5, 1.68), on(3), on(4), 55);
+    else if (s < 2.24) { const u = span(s, 1.68, 2.24); pos = toss(u, on(4), [895, 780, 92], 190); }
+    else { const u = span(s, 2.24, LENGTH); pos = toss(u, [895, 780, 92], [500, 590, 300], 330); }
+    if (s < 1.3) { yaw = Math.sin(s * 7) * .5; tilt = Math.sin(s * 5) * .3; roll = -s * 2.4; }
+    else if (s < 2.24) { roll = -(s - 1.3) * 17; tilt = (s - 1.3) * 13; yaw = Math.sin(s * 14) * 1.1; }
+    else { const k = (1 - span(s, 2.24, LENGTH)) ** 2; roll = -k * Math.PI * 6; tilt = k * 2.5; }
+
+    [[.42, 0], [.86, 1], ...bumps.map((at, i) => [at, Math.min(4, i + 2)])].forEach(([at, i]) => impact(g, FLIGHT[i][0], FLIGHT[i][1], s, at, 70));
+    impact(g, 895, 850, s, 2.24, 140, '255,214,120');
+    if (s >= 1.3 && s < 2.24) for (let k = 4; k > 0; k--) { g.globalAlpha = .08 * (5 - k); g.fillStyle = color; g.beginPath(); g.arc(pos[0] - k * 46, pos[1] - k * 22, pos[2] * (1 - k * .1), 0, Math.PI * 2); g.fill(); }
+    g.globalAlpha = 1;
+    ball(g, pos[0], pos[1], pos[2], color, roll, yaw, tilt, s < 2.9 ? pressed(s, [.42, .86, ...bumps, 2.25], .07) : 0);
+    say(g, s, .42, .84, '咚。', 330, 230, 84, -.14);
+    say(g, s, .86, 1.18, '咚。咚。', 560, 250, 88, .12);
+    say(g, s, 1.2, 1.5, '啊！踩空！', 640, 250, 104, .15, 8);
+    say(g, s, 1.52, 2.2, '哎呀呀呀呀～', 600, 240, 100, .1, 15);
+    say(g, s, 2.26, 2.96, '蹦——！', 370, 235, 112, -.14);
+  }
+
+  /* 8 彈簧床：熱身兩下 → 空中翻轉特技 → 衝出畫面，咻地墜下、重重落床再撲向鏡頭 */
+  function trampoline(g, p, t, frame, color) {
+    const s = p * LENGTH, bed = 840;
+    const landings = [.28, .74, 1.34, 2.46], sag = Math.max(pressed(s, [.28, .74], .1) * 75, pressed(s, [1.34], .11) * 120, pressed(s, [2.46], .12) * 190);
+    jolt(g, s, [2.46], 30);
+    g.strokeStyle = '#cfd6e6'; g.lineWidth = 18; g.lineCap = 'round';
+    for (const x of [150, 330, 670, 850]) { g.beginPath(); g.moveTo(x, bed); g.lineTo(x + (x < 500 ? -35 : 35), 1010); g.stroke(); }
+    g.strokeStyle = '#10142e'; g.lineWidth = 34; g.beginPath(); g.moveTo(120, bed); g.quadraticCurveTo(500, bed + sag * 2, 880, bed); g.stroke();
+    g.strokeStyle = '#f3da94'; g.lineWidth = 8; g.beginPath(); g.moveTo(120, bed - 15); g.quadraticCurveTo(500, bed - 15 + sag * 2, 880, bed - 15); g.stroke();
+    g.fillStyle = '#e0526b'; g.fillRect(95, bed - 24, 70, 48); g.fillRect(835, bed - 24, 70, 48);
+
+    const low = (r, dip) => [500, bed - 15 - r + dip, r];
+    let pos = null, roll = 0, yaw = 0, tilt = 0;
+    if (s < .28) { const u = s / .28; pos = [500, lerp(140, low(105, 60)[1], u * u), 105]; }
+    else if (s < .74) pos = toss(span(s, .28, .74), low(105, 60), low(112, 60), 190);
+    else if (s < 1.34) { const u = span(s, .74, 1.34); pos = toss(u, low(112, 60), low(125, 100), 330); roll = -u * Math.PI * 4; yaw = Math.sin(u * Math.PI) * .5; }
+    else if (s < 1.68) { const u = span(s, 1.34, 1.68); pos = [lerp(500, 560, u), lerp(low(125, 100)[1], -320, easeOut(u)), lerp(125, 150, u)]; yaw = u * Math.PI * 4; tilt = u * 5; }
+    else if (s >= 2.2 && s < 2.46) { const u = span(s, 2.2, 2.46); pos = [500, lerp(-330, low(190, 150)[1], u * u), 190]; roll = -u * Math.PI * 2; }
+    else if (s >= 2.46) { const u = span(s, 2.46, LENGTH); pos = toss(u, low(190, 150), [500, 590, 300], 300); const k = (1 - u) ** 2; roll = -k * Math.PI * 4; tilt = k * 2; }
+
+    landings.forEach((at, i) => impact(g, 500, bed + 15, s, at, 110 + i * 40));
+    if (s >= .9 && s < 1.28) for (let i = 0; i < 12; i++) { const a = i / 12 * Math.PI * 2 + s * 9; g.fillStyle = '#ffeaa6'; if (pos) star(g, pos[0] + Math.cos(a) * 215, pos[1] + Math.sin(a) * 150, 18 + (i % 3) * 8, a); }
+    if (s >= 1.68 && s < 2.46) { const u = span(s, 1.68, 2.46); shadow(g, 500, bed + 6, 50 + u * u * 240, .3 + u * .4); }
+    else if (pos) shadow(g, pos[0], bed + 25 + sag, pos[2] * clamp(1 - (bed - pos[1]) / 900), .4);
+    if (s >= 1.72 && s < 2.2) { // 天上一閃
+      const u = span(s, 1.72, 2.2);
+      g.fillStyle = '#fff7d0'; star(g, 560, 190, 20 + Math.abs(Math.sin(u * Math.PI * 3)) * 62, u * 3);
+    }
+    if (s >= 2.2) focusLines(g, 500, 590, 390, 60, '#ffffff66', frame);
+    if (pos) ball(g, pos[0], pos[1], pos[2], color, roll, yaw, tilt, pressed(s, [.28, .74, 1.34, 2.47], .08));
+    say(g, s, .28, .7, '咚～', 260, 260, 96);
+    say(g, s, .74, .92, '咚～～', 750, 260, 106, .16);
+    say(g, s, .94, 1.3, '看我翻一圈！', 390, 215, 84, -.1);
+    say(g, s, 1.36, 1.7, '再高一點——！', 320, 480, 100, -.1, 7);
+    say(g, s, 1.76, 2.18, '……飛到哪去了？', 500, 470, 90, -.04);
+    say(g, s, 2.2, 2.46, '咻——！', 780, 330, 100, .18, 8);
+    say(g, s, 2.5, 2.96, '著地！', 330, 235, 118, -.14);
+  }
+
+  /* 10 彈珠台：拉桿發射 → 一路撞燈，最後在兩顆燈之間瘋狂連撞 → 掉向出口時被擋板啪地打向鏡頭 */
+  const PINS = [[250, 330, '#e0526b'], [760, 300, '#ffcf55'], [790, 610, '#4fbf8b'], [380, 520, '#6fa8ff'], [620, 520, '#c98bff']];
+  const ROUTE = [ // [秒, x, y, 撞到第幾顆燈]
+    [0, 860, 930], [.42, 860, 220], [.62, 345, 340, 0], [.86, 680, 365, 1], [1.08, 710, 640, 2], [1.28, 470, 520, 3],
+    [1.38, 535, 520, 4], [1.47, 465, 505, 3], [1.56, 535, 535, 4], [1.64, 465, 520, 3], [1.72, 535, 505, 4], [1.8, 465, 530, 3], [1.88, 535, 520, 4],
+    [2.32, 500, 880]
+  ];
+  const HITS = ROUTE.filter(q => q[3] !== undefined);
+  function pinball(g, p, t, frame, color) {
+    const s = p * LENGTH;
+    jolt(g, s, [2.32], 24);
+    g.fillStyle = '#0a1230'; g.fillRect(70, 110, 860, 920);
+    g.lineWidth = 18; g.strokeStyle = '#d9b35c'; g.strokeRect(70, 110, 860, 920);
+    const frenzy = s >= 1.28 && s < 1.9;
+    for (let i = 0; i < 44; i++) { const side = i < 22, y = 140 + (i % 22) * 41; g.fillStyle = (i + Math.floor(s * (frenzy ? 30 : 12))) % 3 ? '#8a6a2e' : '#ffeaa6'; g.beginPath(); g.arc(side ? 96 : 904, y, 8, 0, Math.PI * 2); g.fill(); }
+    PINS.forEach(([x, y, hue], i) => {
+      const hit = HITS.find(q => q[3] === i && s >= q[0] && s < q[0] + .13), grow = hit ? 1 + (1 - (s - hit[0]) / .13) * .3 : 1;
+      g.save(); if (hit) { g.shadowColor = hue; g.shadowBlur = 60; }
+      g.fillStyle = hit ? '#fff6d0' : '#1c2c5c'; g.beginPath(); g.arc(x, y, 58 * grow, 0, Math.PI * 2); g.fill();
+      g.lineWidth = 14; g.strokeStyle = hue; g.stroke(); g.fillStyle = hue; star(g, x, y, 29 * grow, hit ? s * 12 : 0); g.restore();
+    });
+    HITS.forEach(([at, x, y], i) => { if (i < 4) impact(g, x, y, s, at, 75); });
+    const flip = easeOut(span(s, 2.26, 2.36)); // 底部擋板
+    for (const side of [-1, 1]) {
+      const px = 500 + side * 250, a = .42 - flip * .9;
+      g.strokeStyle = '#f3da94'; g.lineWidth = 38; g.lineCap = 'round';
+      g.beginPath(); g.moveTo(px, 880); g.lineTo(px - side * Math.cos(a) * 180, 880 + Math.sin(a) * 180); g.stroke();
+    }
+    const plunger = s < .12 ? s / .12 * 40 : 40 * (1 - span(s, .12, .18)); // 發射拉桿
+    g.fillStyle = '#cfd6e6'; g.fillRect(826, 985 + plunger - 40, 68, 22); g.fillRect(850, 985 + plunger - 30, 20, 60);
+
+    let x, y, r;
+    if (s < .12) { x = 860; y = 910 + plunger; r = 56; }
+    else if (s < 2.32) {
+      const i = Math.max(1, ROUTE.findIndex(q => q[0] >= s)), a = ROUTE[i - 1], b = ROUTE[i];
+      let u = clamp((s - Math.max(.12, a[0])) / (b[0] - Math.max(.12, a[0])));
+      if (i === ROUTE.length - 1) u = u * u;
+      x = lerp(a[1], b[1], u); y = lerp(a[2], b[2], u); r = lerp(56, 100, span(s, 0, 2.32));
+      if (i === 2) y -= Math.sin(Math.PI * u) * 130; // 從軌道頂端繞出來
+    } else { const u = span(s, 2.32, LENGTH), q = toss(u, [500, 780, 100], [500, 590, 300], 270); [x, y, r] = q; }
+    if (s > .12 && s < 2.32) for (let k = 5; k > 0; k--) { g.fillStyle = `rgba(255,225,140,${.07 * (6 - k)})`; g.beginPath(); g.arc(x + Math.sin(s * 40 + k) * 6, y + k * (s < .42 ? 44 : 0), r * (.7 - k * .07), 0, Math.PI * 2); g.fill(); }
+    const k = s >= 2.32 ? (1 - span(s, 2.32, LENGTH)) ** 2 : 1;
+    paintBall3d(g, x, y, r, color, '?', -k * (s >= 2.32 ? Math.PI * 6 : s * 13), s >= 2.32 ? k * 2 : Math.sin(s * 11) * 1.2, k * (s >= 2.32 ? 1.8 : s * 4));
+    impact(g, 500, 890, s, 2.32, 170, '255,214,120');
+    HITS.forEach(([at, hx, hy], i) => { if (i < 4) say(g, s, at, at + .22, '叮！', Math.max(200, Math.min(800, hx + (hx < 500 ? 150 : -150))), hy - 105, 80, hx < 500 ? -.18 : .18); });
+    if (frenzy) { const count = HITS.filter((q, i) => i >= 3 && s >= q[0]).length; comicText(g, '叮'.repeat(Math.min(count, 5)) + '！', 500, 300, 92 + count * 5, Math.sin(s * 40) * .08); comicText(g, `連擊 ×${count}`, 500, 760, 84, -.06); }
+    say(g, s, .14, .5, '發射！', 330, 800, 100, -.16);
+    say(g, s, 1.98, 2.3, '要掉下去了…', 500, 280, 92, -.06, 4);
+    say(g, s, 2.34, 2.96, '啪！大反彈！', 410, 235, 86, -.12);
+  }
+
+  // 沒有自選音檔時用的合成音效，時間點和動作一致（秒）
+  const SOUNDS = {
+    B: at => { [[.4, 90], [.82, 100], [1.2, 110]].forEach(([s, f]) => { tone(f, at(s), .2, .35); noise(at(s), .1, .15, 500); }); slide(300, 1500, at(1.22), .3, .06, 'sine'); slide(1600, 300, at(1.85), .36, .07, 'sine'); tone(55, at(2.22), .5, .55); noise(at(2.22), .4, .4, 900, 150); },
+    C: at => { noise(at(.04), .44, .3, 400, 2600); noise(at(.68), .42, .3, 2600, 400); noise(at(1.28), .24, .28, 500, 2400); slide(1500, 700, at(1.5), .5, .07); noise(at(1.5), .5, .2, 3200, 1600); for (let s = 2.04; s < 2.4; s += .11) tone(520, at(s), .07, .09); [783.99, 1046.5].forEach((f, i) => chime(f, at(2.5 + i * .12), .3, .1)); },
+    R: at => { [[.42, 392], [.86, 349.23]].forEach(([s, f]) => tone(f, at(s), .22, .3)); [1.3, 1.5, 1.68, 1.84].forEach((s, i) => { tone(330 - i * 40, at(s), .14, .34); noise(at(s), .07, .18, 500); }); slide(900, 260, at(1.32), .55, .06, 'triangle'); slide(140, 900, at(2.24), .36, .2, 'sine'); },
+    S: at => { [.28, .74, 1.34].forEach((s, i) => slide(120 + i * 20, 480 + i * 160, at(s), .28, .2, 'sine')); [1.0, 1.1, 1.2].forEach((s, i) => chime(1318.5 + i * 220, at(s), .25, .08)); slide(600, 1900, at(1.38), .34, .05, 'sine'); chime(2093, at(1.9), .3, .08); slide(1700, 250, at(2.14), .32, .09, 'sine'); tone(65, at(2.46), .4, .5); noise(at(2.46), .25, .3, 700, 200); },
+    N: at => { noise(at(.12), .3, .22, 500, 3000); HITS.forEach(([s], i) => chime(880 * 2 ** (i / 12), at(s), .16, .11)); slide(700, 220, at(1.95), .34, .08, 'triangle'); tone(90, at(2.32), .25, .5); noise(at(2.32), .18, .35, 2600, 600); [1046.5, 1318.5, 1568, 2093].forEach((f, i) => chime(f, at(2.5 + i * .06), .4, .08)); }
+  };
+
+  return { length: LENGTH, paint: { B: drop, C: brake, R: stairs, S: trampoline, N: pinball }, sounds: SOUNDS, tools: { LENGTH, toss, span, pressed, ball, impact, say, jolt, speedStreaks } };
+})();
+
+// 過場劇情：1、4、5、6、9、11、12、13（約 3 秒三段劇情，時間以秒寫）
+(() => {
+  const { LENGTH, toss, span, pressed, ball, impact, say, jolt, speedStreaks } = STORY.tools;
+  const smooth = u => u * u * (3 - 2 * u);
+  // 結尾共用：還要翻幾圈才停在正面（u 從 0 到 1 時，回傳值由大到 0）
+  const unwind = u => (1 - u) ** 2;
+
+  function trail(g, color, points) {
+    points.forEach(([x, y, r], i) => { g.globalAlpha = .09 * (points.length - i); g.fillStyle = color; g.beginPath(); g.arc(x, y, r * (1 - i * .09), 0, Math.PI * 2); g.fill(); });
+    g.globalAlpha = 1;
+  }
+  function chute(g) {
+    g.beginPath(); g.moveTo(455, 330); g.lineTo(545, 330); g.lineTo(1060, 1080); g.lineTo(-60, 1080); g.closePath();
+    g.fillStyle = '#d9b35c38'; g.fill(); g.lineWidth = 7; g.strokeStyle = '#f3da94'; g.stroke();
+  }
+  function sparkles(g, x, y, radius, s, count = 10) {
+    for (let i = 0; i < count; i++) { const a = i / count * Math.PI * 2 + s * 6; g.fillStyle = '#ffeaa6'; star(g, x + Math.cos(a) * radius, y + Math.sin(a) * radius * .7, 14 + (i % 3) * 8, a); }
+  }
+  // 沿著折線（含時間）走：[[秒, x, y, 半徑], ...]
+  function along(list, s) {
+    const i = Math.max(1, list.findIndex(q => q[0] >= s)), a = list[i - 1], b = list[i], u = clamp((s - a[0]) / (b[0] - a[0]));
+    return [lerp(a[1], b[1], u), lerp(a[2], b[2], u), lerp(a[3], b[3], u)];
+  }
+
+  /* 1 正面衝刺：沿滑道彈跳衝來 → 撞上跳台飛上天轉體 → 重落加速，一口氣衝到臉前 */
+  function rush(g, p, t, frame, color) {
+    const s = p * LENGTH;
+    jolt(g, s, [2.05], 24);
+    chute(g);
+    g.fillStyle = '#e8c466'; g.beginPath(); g.moveTo(365, 700); g.lineTo(635, 700); g.lineTo(600, 640); g.lineTo(400, 640); g.fill();
+    g.strokeStyle = '#06122e'; g.lineWidth = 5; for (const x of [440, 500, 560]) { g.beginPath(); g.moveTo(x - 22, 690); g.lineTo(x, 656); g.lineTo(x + 22, 690); g.stroke(); }
+    let pos, roll, yaw = 0, tilt = 0;
+    if (s < .5) pos = toss(s / .5, [500, 335, 30], [350, 520, 70], 120);
+    else if (s < 1.0) pos = toss(span(s, .5, 1.0), [350, 520, 70], [500, 590, 120], 140);
+    else if (s < 1.85) { const u = span(s, 1.0, 1.85), hang = u < .5 ? .5 * Math.sin(u * Math.PI) : 1 - .5 * Math.sin(u * Math.PI); pos = toss(hang, [500, 590, 120], [500, 640, 150], 390); yaw = u * Math.PI * 4; tilt = u * Math.PI * 2; }
+    else if (s < 2.05) { const u = span(s, 1.85, 2.05); pos = [500, lerp(640, 720, u * u), 155]; }
+    else if (s < 2.35) { const u = span(s, 2.05, 2.35); pos = [500 - Math.sin(u * Math.PI) * 190, lerp(720, 640, u), lerp(155, 130, u)]; }
+    else { const u = span(s, 2.35, LENGTH); pos = [lerp(500, 500, u), lerp(640, 590, easeOut(u)), u < .72 ? lerp(130, 355, (u / .72) ** 2) : lerp(355, 300, easeOut((u - .72) / .28))]; yaw = Math.sin(u * Math.PI * 2) * .5 * (1 - u); }
+    roll = s < 2.35 ? -s * 9 : -unwind(span(s, 2.35, LENGTH)) * Math.PI * 6;
+    impact(g, 350, 590, s, .5, 80); impact(g, 500, 690, s, 1.0, 130); impact(g, 500, 875, s, 2.05, 190, '255,214,120');
+    shadow(g, pos[0], s < 1.0 ? pos[1] + pos[2] : lerp(740, 905, span(s, 1.0, 2.4)), pos[2], .38);
+    if (s >= 1.25 && s < 1.75) sparkles(g, pos[0], pos[1], pos[2] + 75, s);
+    if (s >= 2.35) focusLines(g, 500, 600, 430 - span(s, 2.35, 2.9) * 90, 80, '#ffffffaa', frame);
+    ball(g, pos[0], pos[1], pos[2], color, roll, yaw, tilt, pressed(s, [.5, 1.0, 2.07], .08));
+    say(g, s, .1, .95, '咕嚕咕嚕…', 270, 220, 80);
+    say(g, s, 1.02, 1.4, '起飛——！', 300, 230, 108);
+    say(g, s, 1.42, 1.9, '喔喔喔～', 720, 780, 100, .14, 5);
+    say(g, s, 2.07, 2.38, '加速！！', 700, 260, 118, .14, 10);
+    say(g, s, 2.55, 2.97, '衝啊——！', 300, 220, 112);
+  }
+
+  /* 4 聖誕雪坡：小雪球滾下坡 → 撞飛雪人，戴著帽子繼續滾 → 衝出雪跳台，砸到鏡頭前裂開 */
+  function snowman(g, x, y, burst) {
+    const fly = easeOut(burst), part = (dx, dy, r, spin) => {
+      g.save(); g.translate(x + dx * (1 + fly * 6), y + dy - fly * 160 * spin + burst * burst * 380); g.rotate(burst * spin * 7);
+      g.fillStyle = '#f7fbff'; g.strokeStyle = '#6c86b4'; g.lineWidth = 5; g.beginPath(); g.arc(0, 0, r, 0, Math.PI * 2); g.fill(); g.stroke(); g.restore();
+    };
+    part(-6, 0, 62, .6); part(10, -86, 46, 1.3);
+    if (!burst) { g.fillStyle = '#06122e'; for (const dx of [-4, 26]) { g.beginPath(); g.arc(x + dx, y - 98, 6, 0, Math.PI * 2); g.fill(); } g.fillStyle = '#ff9c3a'; g.beginPath(); g.moveTo(x + 12, y - 84); g.lineTo(x - 52, y - 74); g.lineTo(x + 12, y - 70); g.fill(); g.fillStyle = '#c0273f'; g.fillRect(x - 30, y - 52, 86, 17); }
+  }
+  function hat(g, x, y, size, angle) {
+    g.save(); g.translate(x, y); g.rotate(angle); g.fillStyle = '#12141f'; g.fillRect(-size * .85, -size * .14, size * 1.7, size * .24); g.fillRect(-size * .5, -size * 1.05, size, size * .95); g.fillStyle = '#c0273f'; g.fillRect(-size * .5, -size * .38, size, size * .2); g.restore();
+  }
+  function snow(g, p, t, frame, color) {
+    const s = p * LENGTH;
+    jolt(g, s, [1.05, 2.45], 24);
+    for (const [x, y, k] of [[110, 520, 1], [235, 470, .7], [905, 800, 1.15]]) { g.fillStyle = '#123f35'; for (let i = 0; i < 3; i++) { g.beginPath(); g.moveTo(x, y - (150 - i * 55) * k); g.lineTo(x + (55 + i * 22) * k, y - (50 - i * 55) * k); g.lineTo(x - (55 + i * 22) * k, y - (50 - i * 55) * k); g.fill(); } }
+    g.beginPath(); g.moveTo(1000, 270); g.quadraticCurveTo(640, 700, 330, 790); g.quadraticCurveTo(230, 810, 175, 735); g.lineTo(175, 880); g.lineTo(0, 920); g.lineTo(0, 1080); g.lineTo(1000, 1080); g.closePath();
+    const slope = g.createLinearGradient(0, 400, 0, 1080); slope.addColorStop(0, '#f4f9ff'); slope.addColorStop(1, '#9db4da'); g.fillStyle = slope; g.fill();
+    const path = [[0, 930, 270, 40], [.5, 780, 440, 62], [1.05, 590, 600, 92], [1.5, 400, 640, 118], [1.8, 210, 650, 135]];
+    let x, y, r, crack = 0;
+    if (s < 1.8) { [x, y, r] = along(path, s); y -= Math.abs(Math.sin(s * 10)) * 26; }
+    else if (s < 2.45) { const u = span(s, 1.8, 2.45); [x, y, r] = toss(u, [210, 650, 135], [500, 640, 255], 460); }
+    else { const u = span(s, 2.45, LENGTH); [x, y, r] = toss(u, [500, 640, 255], [500, 590, 305], 60); crack = u; }
+    snowman(g, 520, 625, span(s, 1.05, 1.7));
+    for (let i = 1; i <= 12; i++) { const [ox, oy, or] = along(path, Math.max(0, Math.min(1.8, s - i * .07))); if (s < 1.9) { g.fillStyle = '#b9ccea88'; g.beginPath(); g.ellipse(ox, oy + or * .92, or * .42, or * .13, -.3, 0, Math.PI * 2); g.fill(); } }
+    paintSnowball(g, x, y, r, s < 2.45 ? -s * 11 : -unwind(span(s, 2.45, LENGTH)) * 8, crack);
+    if (s >= 1.05) { // 帽子掉到雪球上
+      if (s < 2.45) { const a = Math.sin(s * 14) * .35; hat(g, x + Math.sin(a) * r, y - Math.cos(a) * r, 46 + r * .18, a); }
+      else { const u = span(s, 2.45, 2.9); hat(g, lerp(x, 840, u), y - r - Math.sin(u * Math.PI) * 170 + u * 130, 92, u * 7); }
+    }
+    impact(g, 520, 660, s, 1.05, 130, '255,255,255'); impact(g, 175, 745, s, 1.8, 90, '255,255,255'); impact(g, 500, 905, s, 2.45, 250, '255,255,255');
+    snowfall(g, t, 60);
+    say(g, s, .08, .95, '沙沙沙…', 270, 215, 86);
+    say(g, s, 1.07, 1.75, '撞到雪人啦！', 330, 230, 96, -.14, 6);
+    say(g, s, 1.85, 2.4, '飛起來囉～', 700, 240, 98, .14);
+    say(g, s, 2.5, 2.97, '喀啦…！', 270, 230, 106);
+  }
+
+  /* 5 S 形彎道：高速甩尾 → 彎太急飛出賽道、凌空接回 → 衝過終點旗，撲向鏡頭 */
+  function snake(g, p, t, frame, color) {
+    const s = p * LENGTH;
+    jolt(g, s, [2.0], 18);
+    const edge = side => Array.from({ length: 101 }, (_, i) => { const [x, y] = snakePoint(i / 20); return [x + side * (16 + i * 1.5), y]; });
+    const L = edge(-1), R = edge(1);
+    g.beginPath(); L.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); [...R].reverse().forEach(([x, y]) => g.lineTo(x, y)); g.closePath(); g.fillStyle = '#d9b35c3d'; g.fill();
+    g.strokeStyle = '#f3da94'; g.lineWidth = 9; for (const side of [L, R]) { g.beginPath(); side.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.stroke(); }
+    // 終點旗門
+    g.fillStyle = '#f3da94'; g.fillRect(110, 800, 14, 190); g.fillRect(560, 800, 14, 190);
+    const torn = s >= 2.45;
+    for (let i = 0; i < 18; i++) for (let j = 0; j < 2; j++) { const x = 124 + i * 24.5, gone = torn && i > 3 && i < 15; if (gone) continue; g.fillStyle = (i + j) % 2 ? '#fff' : '#12141f'; g.fillRect(x, 800 + j * 22, 24.5, 22); }
+    const size = v => lerp(34, 135, clamp(v / 3.6) ** 2);
+    const onTrack = v => { const [x, y] = snakePoint(v); const r = size(v); return [x, y - r * .75, r]; };
+    let pos, bend = 0, tilt = 0, vNow = null;
+    if (s < 1.35) { vNow = lerp(0, 2.0, (s / 1.35) ** 1.15); pos = onTrack(vNow); }
+    else if (s < 2.0) { const u = span(s, 1.35, 2.0); pos = toss(u, onTrack(2.0), onTrack(3.0), 250); pos[0] += Math.sin(u * Math.PI) * 230; tilt = u * Math.PI * 4; }
+    else if (s < 2.45) { vNow = lerp(3.0, 3.75, span(s, 2.0, 2.45)); pos = onTrack(vNow); }
+    else { const u = span(s, 2.45, LENGTH); pos = toss(u, onTrack(3.75), [500, 590, 300], 130); }
+    if (vNow !== null) { bend = Math.max(-1, Math.min(1, (snakePoint(vNow + .22)[0] - snakePoint(vNow)[0]) / 170)); tilt = -bend * .55; }
+    shadow(g, pos[0], s >= 1.35 && s < 2.0 ? lerp(onTrack(2)[1] + 90, onTrack(3)[1] + 110, span(s, 1.35, 2.0)) : s >= 2.45 ? lerp(pos[1] + pos[2], 905, span(s, 2.45, 3)) : pos[1] + pos[2] * .9, pos[2], .4);
+    if (vNow !== null && Math.abs(bend) < .5 && s > .2) for (let i = 0; i < 18; i++) { const u = (t * 3.5 + rnd(i)) % 1, side = pos[0] > 500 ? 1 : -1, sx = pos[0] + side * (pos[2] * .75 + u * 170 * rnd(i + 3)), sy = pos[1] + pos[2] * .75 - u * 130 * rnd(i + 9); g.strokeStyle = `rgba(255,216,107,${1 - u})`; g.lineWidth = 6; g.beginPath(); g.moveTo(sx, sy); g.lineTo(sx + side * 40, sy - 13); g.stroke(); }
+    impact(g, onTrack(3)[0], onTrack(3)[1] + 80, s, 2.0, 110, '255,214,120');
+    if (torn) for (let i = 0; i < 26; i++) { const u = span(s, 2.45, 2.95), a = rnd(i) * Math.PI * 2; g.fillStyle = i % 2 ? `rgba(255,255,255,${1 - u})` : `rgba(18,20,31,${1 - u})`; g.fillRect(340 + (rnd(i + 5) - .5) * 360 + Math.cos(a) * u * 300, 820 + Math.sin(a) * u * 240 + u * u * 150, 24, 20); }
+    const rest = s >= 2.45 ? unwind(span(s, 2.45, LENGTH)) : 1;
+    ball(g, pos[0], pos[1], pos[2], color, s >= 2.45 ? -rest * Math.PI * 4 : -s * 10, bend * 1.1 + (s >= 1.35 && s < 2.0 ? span(s, 1.35, 2.0) * Math.PI * 2 : 0), s >= 2.45 ? rest * 1.5 : tilt, pressed(s, [2.02], .09));
+    if (vNow !== null && s < 1.35) say(g, s, .1, 1.32, bend > 0 ? '右甩～！' : '左甩～！', bend > 0 ? 270 : 730, 220, 94, bend > 0 ? -.16 : .16);
+    say(g, s, 1.38, 2.0, '飛出去了——！', 380, 240, 96, -.12, 9);
+    say(g, s, 2.02, 2.44, '接回來啦！', 700, 250, 96, .14);
+    say(g, s, 2.5, 2.97, '衝線！', 300, 230, 130);
+  }
+
+  /* 6 雲霄飛車：爬上最高點，卡住晃兩下 → 俯衝接一個大迴圈 → 衝出軌道飛向鏡頭 */
+  const LOOP = { x: 610, y: 625, r: 185 };
+  const RIDE = [[-90, 980], [80, 880], [230, 420], [300, 285], [360, 330], [450, 720], [LOOP.x, LOOP.y + LOOP.r]];
+  function ridePoint(v) { // 0～6 是爬升和俯衝，6～7 是迴圈一整圈，7～8 是離開
+    if (v <= 6) { const i = Math.max(0, Math.min(5, Math.floor(v))), u = v - i, a = RIDE[i], b = RIDE[i + 1]; return [lerp(a[0], b[0], u), lerp(a[1], b[1], u)]; }
+    if (v <= 7) { const a = Math.PI / 2 - (v - 6) * Math.PI * 2; return [LOOP.x + Math.cos(a) * LOOP.r, LOOP.y + Math.sin(a) * LOOP.r]; }
+    return [lerp(LOOP.x, 960, v - 7), lerp(LOOP.y + LOOP.r, 690, (v - 7) ** 2)];
+  }
+  function coaster(g, p, t, frame, color) {
+    const s = p * LENGTH;
+    g.strokeStyle = '#8a642e'; g.lineWidth = 8;
+    for (const v of [.7, 1.4, 2.1, 2.8, 3.5, 4.3, 5.2, 5.9, 7.45, 7.9]) { const [x, y] = ridePoint(v); g.beginPath(); g.moveTo(x, y + 16); g.lineTo(x, 1080); g.stroke(); }
+    for (const [off, w] of [[0, 14], [24, 8]]) { g.strokeStyle = '#f3da94'; g.lineWidth = w; g.beginPath(); for (let i = 0; i <= 200; i++) { const [x, y] = ridePoint(i / 200 * 8); i ? g.lineTo(x, y + off) : g.moveTo(x, y + off); } g.stroke(); }
+    const R = 74;
+    let v = null, wob = 0;
+    if (s < .95) v = lerp(.5, 2.85, s / .95);
+    else if (s < 1.4) { const u = span(s, .95, 1.4); v = 2.85 + u * .22 + Math.sin(u * Math.PI * 4) * .17; wob = Math.sin(u * Math.PI * 4) * .4; }
+    else if (s < 1.75) v = lerp(3.07, 6, span(s, 1.4, 1.75) ** 1.6);
+    else if (s < 2.2) v = lerp(6, 7, span(s, 1.75, 2.2));
+    else if (s < 2.38) v = lerp(7, 8, span(s, 2.2, 2.38));
+    // 球貼在軌道上方（迴圈裡則貼在內側）
+    const spot = w => {
+      const [x, y] = ridePoint(w);
+      if (w > 6 && w < 7) { const dx = LOOP.x - x, dy = LOOP.y - y, d = Math.hypot(dx, dy); return [x + dx / d * R, y + dy / d * R, R]; }
+      return [x, y - R * .88, lerp(54, R, clamp(w / 3))];
+    };
+    let pos;
+    if (v !== null) pos = spot(v); else { const u = span(s, 2.38, LENGTH); pos = toss(u, spot(8), [500, 590, 300], 280); }
+    if (s >= 1.5 && s < 2.38) trail(g, color, [1, 2, 3, 4].map(k => spot(Math.max(3, v - k * .13))));
+    if (s >= 1.4 && s < 2.4) focusLines(g, pos[0], pos[1], 230, 50, '#ffffff66', frame);
+    const rest = unwind(span(s, 2.38, LENGTH));
+    paintBall3d(g, pos[0], pos[1], pos[2], color, '?', s >= 2.38 ? -rest * Math.PI * 4 : -s * 6, s >= 2.38 ? rest * 2 : (v || 0) * 2.4, s >= 2.38 ? rest * 1.5 : wob + (v > 6 && v < 7 ? -(v - 6) * Math.PI * 2 : 0));
+    say(g, s, .05, .93, '喀啦喀啦喀啦…', 650, 200, 76, .1);
+    say(g, s, .98, 1.38, '不要不要不要～', 680, 220, 84, .12, 8);
+    say(g, s, 1.42, 1.74, '哇啊——！', 720, 250, 112, .14, 7);
+    say(g, s, 1.76, 2.3, '大迴圈——！', 600, 250, 106, .08);
+    say(g, s, 2.45, 2.97, '呀呼——！', 300, 230, 118);
+  }
+
+  /* 9 鋼琴跳鍵：一鍵一音往上跳 → 快速滾過整排琴鍵 → 跳到高空停一拍，重重砸出和弦 */
+  const keyX = i => 108 + i * 131;
+  const NOTES = [[.25, 0, 'Do'], [.5, 2, 'Mi'], [.75, 4, 'Sol'], [1.0, 6, 'Si']];
+  const RUN = [6, 5, 4, 3, 2, 1, 0].map((key, i) => [1.18 + i * .1, key]);
+  function piano(g, p, t, frame, color) {
+    const s = p * LENGTH;
+    jolt(g, s, [2.45], 26);
+    for (let i = 0; i < 5; i++) { g.strokeStyle = '#f3da9440'; g.lineWidth = 4; g.beginPath(); for (let x = 0; x <= 1000; x += 25) { const y = 330 + i * 42 + Math.sin(x / 150 + s * 5) * (24 + pressed(s, [2.45], .5) * 40); x ? g.lineTo(x, y) : g.moveTo(x, y); } g.stroke(); }
+    g.fillStyle = '#06122e'; g.fillRect(20, 790, 960, 290); g.fillStyle = '#d9b35c'; g.fillRect(20, 790, 960, 16);
+    const chord = s >= 2.45 && s < 2.75;
+    for (let i = 0; i < 7; i++) {
+      const lit = chord || [...NOTES.map(n => [n[0], n[1]]), ...RUN].some(([at, k]) => k === i && s >= at && s < at + .14), x = keyX(i) - 62, dy = lit ? 24 : 0;
+      g.fillStyle = lit ? ['#ffd45c', '#ffb3b3', '#b8f0c8', '#b8d8ff'][chord ? i % 4 : 0] : '#f4f6fb'; g.fillRect(x, 815 + dy, 124, 230); g.lineWidth = 5; g.strokeStyle = '#06122e'; g.strokeRect(x, 815 + dy, 124, 230);
+    }
+    g.fillStyle = '#0b0b14'; for (const i of [0, 1, 3, 4, 5]) g.fillRect(keyX(i) + 34, 812, 64, 130);
+    const R = 80, on = i => [keyX(i), 815 - R, R];
+    let pos, yaw = 0, roll = 0, tilt = 0;
+    if (s < .25) pos = toss(s / .25, [-100, 380, 70], on(0), 60);
+    else if (s < 1.0) { const i = NOTES.findIndex(n => n[0] > s), a = NOTES[i - 1], b = NOTES[i]; pos = toss(span(s, a[0], b[0]), on(a[1]), on(b[1]), 200 + i * 25); }
+    else if (s < 1.18) pos = on(6);
+    else if (s < 1.78) { const i = Math.max(1, RUN.findIndex(n => n[0] >= s)), a = RUN[i - 1], b = RUN[i]; pos = toss(span(s, a[0], b[0]), on(a[1]), on(b[1]), 34); yaw = -(s - 1.18) * 14; }
+    else if (s < 2.28) { const u = easeOut(span(s, 1.78, 2.28)); pos = [lerp(keyX(0), 500, u), lerp(815 - R, 250, u), lerp(R, 130, u)]; yaw = u * Math.PI * 2; }
+    else if (s < 2.45) { const u = span(s, 2.28, 2.45); pos = [500, lerp(250, 815 - 150, u * u), lerp(130, 150, u)]; }
+    else { const u = span(s, 2.45, LENGTH); pos = toss(u, [500, 665, 150], [500, 590, 300], 250); const k = unwind(u); roll = -k * Math.PI * 4; tilt = k * 2; }
+    shadow(g, pos[0], 830, pos[2] * clamp(1 - (760 - pos[1]) / 900), .35);
+    impact(g, 500, 815, s, 2.45, 260, '255,214,120');
+    if (s >= 1.95 && s < 2.28) sparkles(g, pos[0], pos[1], pos[2] + 70, s);
+    ball(g, pos[0], pos[1], pos[2], color, roll || (s < 1.18 ? -s * 5 : 0), yaw, tilt, pressed(s, [...NOTES.map(n => n[0]), 2.47], .07));
+    NOTES.forEach(([at, i, word], k) => say(g, s, at, at + .34, `${word}♪`, keyX(i), 560 - span(s, at, at + .34) * 140 - k * 25, 84, k % 2 ? .16 : -.16));
+    say(g, s, 1.22, 1.85, '噠啦啦啦啦～', 500, 420, 100, -.1, 8);
+    say(g, s, 1.9, 2.3, '最後一個音…', 300, 620, 88, -.1);
+    say(g, s, 2.5, 2.97, '鏘——！！', 330, 230, 122);
+  }
+
+  /* 11 假動作：慢慢靠近 → 掉頭「掰掰」滾遠 → 從左右兩邊偷看 → 蹲一下，突然撲臉 */
+  function feint(g, p, t, frame, color) {
+    const s = p * LENGTH;
+    chute(g);
+    if (s < .75) { const u = easeOut(s / .75), r = lerp(40, 165, u), y = lerp(360, 640, u); shadow(g, 500, y + r, r); paintBall3d(g, 500, y, r, color, '?', -unwind(u) * Math.PI * 4, 0, 0); }
+    else if (s < 1.15) { shadow(g, 500, 805, 165); paintBall3d(g, 500, 640, 165, color, '?', 0, Math.sin(span(s, .75, 1.15) * Math.PI * 2) * 1.05, 0); }
+    else if (s < 1.7) { const u = span(s, 1.15, 1.7), turned = clamp(u * 3) * Math.PI, e = clamp((u - .3) / .7), r = lerp(165, 36, e), y = lerp(640, 355, e) - Math.abs(Math.sin(e * 12)) * 30 * (1 - e); shadow(g, 500, y + r, r); paintBall3d(g, 500, y, r, color, '?', e * 14, turned, 0); }
+    else if (s < 2.05) { const u = span(s, 1.7, 2.05), peek = Math.sin(clamp(u * 1.15) * Math.PI); paintBall3d(g, 1150 - peek * 290, 640, 215, color, '?', 0, -.5, -peek * .35); }
+    else if (s < 2.4) { const u = span(s, 2.05, 2.4), peek = Math.sin(clamp(u * 1.15) * Math.PI); paintBall3d(g, -150 + peek * 290, 560, 215, color, '?', 0, .5, peek * .35); }
+    else if (s < 2.62) { const u = span(s, 2.4, 2.62), squat = Math.sin(u * Math.PI * .5); shadow(g, 500, 760, 130); ball(g, 500, lerp(500, 630, easeOut(u)), 118, color, 0, Math.sin(u * 22) * .12, 0, squat * .85); }
+    else { const u = span(s, 2.62, LENGTH), r = u < .7 ? lerp(118, 385, (u / .7) ** 2) : lerp(385, 300, easeOut((u - .7) / .3)), y = lerp(630, 590, easeOut(u)); focusLines(g, 500, y, Math.min(430, r + 70), 80, '#ffffffbb', frame); jolt(g, s, [2.9], 26); paintBall3d(g, 500, y, r, color, '?', -unwind(u) * Math.PI * 4, 0, 0); }
+    say(g, s, .1, .72, '慢慢地…', 270, 220, 82);
+    say(g, s, .78, 1.14, '……？', 740, 280, 110, .14);
+    say(g, s, 1.2, 1.68, '那…掰掰～', 300, 230, 100, -.14, 5);
+    say(g, s, 1.82, 2.04, '嗨！', 360, 330, 130);
+    say(g, s, 2.17, 2.39, '這裡啦！', 680, 300, 118, .14);
+    say(g, s, 2.42, 2.62, '嘿…', 500, 300, 110, 0);
+    say(g, s, 2.68, 2.97, '哇啊！！', 300, 210, 135, -.18, 8);
+  }
+
+  /* 12 走鋼索：小心走 → 起風狂晃，掉下去！ → 安全網把球彈回繩上 → 鋼索拉滿，彈向鏡頭 */
+  function rope(g, p, t, frame, color) {
+    const s = p * LENGTH, R = 88;
+    jolt(g, s, [1.78], 22);
+    for (let i = 0; i < 90; i++) { g.fillStyle = ['#ffd97a', '#ffffff', '#ff9d7a'][i % 3] + '99'; g.fillRect(rnd(i) * 1000, 960 + rnd(i + 40) * 110, 5 + rnd(i + 3) * 8, 7); }
+    const netSag = pressed(s, [1.78], .18) * 120;
+    g.strokeStyle = '#9fb7dc'; g.lineWidth = 4;
+    for (let i = 0; i <= 14; i++) { const x = 110 + i * 56; g.beginPath(); g.moveTo(x, 905 + Math.sin(i / 14 * Math.PI) * netSag - 22); g.lineTo(x + 28, 950 + Math.sin(i / 14 * Math.PI) * netSag); g.stroke(); }
+    for (const dy of [-22, 3, 28]) { g.beginPath(); g.moveTo(110, 928 + dy - 20); g.quadraticCurveTo(500, 928 + dy + netSag * 2, 890, 928 + dy - 20); g.stroke(); }
+    for (const x of [55, 945]) { g.fillStyle = '#8a642e'; g.fillRect(x - 17, 520, 34, 560); g.fillStyle = '#f3da94'; g.fillRect(x - 55, 505, 110, 28); }
+    let x, y, size = R, tilt = 0, yaw = 0, roll = 0, wire = 600, wireX = 500, touching = true;
+    if (s < .8) { x = lerp(110, 380, s / .8); tilt = Math.sin(s * 16) * .13; wireX = x; y = wire - R + 4; yaw = (x - 500) / 60; }
+    else if (s < 1.4) { const u = span(s, .8, 1.4), sway = Math.sin(u * Math.PI * 5) * (.3 + u * .7); x = 380 + u * 90 + sway * 70; tilt = sway * .95; wireX = x; wire = 600 + Math.abs(sway) * 70; y = wire - Math.cos(tilt) * R; x += Math.sin(tilt) * R * 1.3; }
+    else if (s < 1.78) { const u = span(s, 1.4, 1.78); x = lerp(580, 500, u); y = lerp(560, 840 + 90, u * u); roll = u * 9; tilt = u * 7; touching = false; wireX = 500; wire = 600 + Math.sin(u * 25) * 30 * (1 - u); }
+    else if (s < 2.3) { const u = span(s, 1.78, 2.3); [x, y] = toss(u, [500, 930, R], [500, 600 - R, R], 300); tilt = (1 - u) * 7; roll = (1 - u) * 6; touching = false; wire = 600; }
+    else if (s < 2.58) { const u = easeOut(span(s, 2.3, 2.58)); x = 500; wire = 600 + u * 245; y = wire - R + 4; yaw = Math.sin(s * 50) * .12; }
+    else { const u = span(s, 2.58, LENGTH); wire = 600 + Math.sin(u * Math.PI * 6) * 200 * (1 - u); [x, y, size] = toss(u, [500, 845 - R, R], [500, 590, 300], 300); const k = unwind(u); roll = -k * Math.PI * 4; tilt = k * 2; touching = false; }
+    g.strokeStyle = '#f3da94'; g.lineWidth = 11; g.beginPath(); g.moveTo(55, 520); g.quadraticCurveTo(wireX * .5 + 40, wire - 15, wireX, wire + (touching ? 4 : 0)); g.quadraticCurveTo(wireX * .5 + 460, wire - 15, 945, 520); g.stroke();
+    if (s >= .8 && s < 1.42) { g.strokeStyle = '#dfeaffaa'; g.lineWidth = 7; g.lineCap = 'round'; for (let i = 0; i < 12; i++) { const wx = ((rnd(i) * 1200 + s * 1900) % 1300) - 150, wy = 220 + rnd(i + 7) * 520; g.beginPath(); g.moveTo(wx - 160, wy); g.quadraticCurveTo(wx - 40, wy - 34, wx + 40, wy); g.stroke(); } }
+    impact(g, 500, 940, s, 1.78, 190, '190,220,255');
+    paintBall3d(g, x, y, size, color, '?', roll, yaw, -tilt);
+    if (s >= .85 && s < 1.4) for (let i = 0; i < 6; i++) { const u = (s * 2.6 + rnd(i)) % 1, side = i % 2 ? 1 : -1; g.fillStyle = `rgba(150,215,255,${1 - u})`; g.beginPath(); g.ellipse(x + side * (R + 25 + u * 90), y - 55 - Math.sin(u * 3) * 60, 11, 18, side * .7, 0, Math.PI * 2); g.fill(); }
+    say(g, s, .08, .76, '小心翼翼…', 280, 250, 82);
+    say(g, s, .84, 1.38, '起風了！！', 700, 260, 104, .14, 12);
+    say(g, s, 1.42, 1.76, '啊——————', 300, 330, 108, -.14, 8);
+    say(g, s, 1.84, 2.3, '有安全網！', 300, 280, 100);
+    say(g, s, 2.32, 2.57, '拉——滿——', 700, 300, 100, .12, 6);
+    say(g, s, 2.62, 2.97, '彈——！', 300, 220, 128);
+  }
+
+  /* 13 迴力鏢：原地高速蓄力，甩出去 → 不見了…忽然超大一顆從鏡頭前掃過 → 遠方畫一大圈飛回來 */
+  function boomerang(g, p, t, frame, color) {
+    const s = p * LENGTH;
+    jolt(g, s, [1.5], 20);
+    for (let i = 0; i < 55; i++) { g.fillStyle = `rgba(255,255,255,${.25 + .55 * Math.abs(Math.sin(t * 3 + i))})`; g.beginPath(); g.arc(rnd(i) * 1000, rnd(i + 80) * 1000, 2 + rnd(i + 2) * 3, 0, Math.PI * 2); g.fill(); }
+    const circlePos = u => { const a = Math.PI * .75 + u * Math.PI * 2.1; return [500 + Math.cos(a) * 330, 440 + Math.sin(a) * 210, lerp(35, 105, u)]; };
+    let pos = null, yaw = 0, roll = 0, tilt = 0;
+    if (s < .45) { const u = s / .45; pos = [500, 640, 120]; yaw = u * u * 26; tilt = Math.sin(u * 40) * .2; g.strokeStyle = '#ffd86bcc'; g.lineWidth = 8; for (let i = 0; i < 3; i++) { g.beginPath(); g.ellipse(500, 640, 165 + i * 36, 55 + i * 12, 0, s * 24 + i * 2, s * 24 + i * 2 + 1.8); g.stroke(); } }
+    else if (s < .72) { const u = span(s, .45, .72); pos = toss(u, [500, 640, 120], [1320, 330, 90], 90); yaw = s * 30; }
+    else if (s >= 1.28 && s < 1.58) { const u = span(s, 1.28, 1.58); pos = [lerp(1450, -480, u), 620 + Math.sin(u * Math.PI) * 90, 400]; yaw = -s * 16; tilt = -.3; }
+    else if (s >= 1.72 && s < 2.45) { const u = span(s, 1.72, 2.45); pos = circlePos(u); yaw = u * 22; tilt = Math.sin(u * 12) * .4; for (let i = 1; i <= 26; i++) { const [ox, oy, or] = circlePos(Math.max(0, u - i * .022)); g.fillStyle = `rgba(255,218,125,${.65 * (1 - i / 27)})`; g.beginPath(); g.arc(ox, oy, Math.max(4, or * .3 * (1 - i / 30)), 0, Math.PI * 2); g.fill(); } }
+    else if (s >= 2.45) { const u = span(s, 2.45, LENGTH); pos = toss(u, circlePos(1), [500, 590, 300], 110); const k = unwind(u); yaw = k * Math.PI * 6; roll = -k * Math.PI * 2; }
+    if (s >= 1.28 && s < 1.58) speedStreaks(g, t, -1, .7);
+    if (pos) paintBall3d(g, pos[0], pos[1], pos[2], color, '?', roll, yaw, tilt);
+    say(g, s, .05, .45, '蓄力中……', 300, 250, 96, -.12, 6 * span(s, 0, .45));
+    say(g, s, .5, .74, '咻——！', 330, 260, 110);
+    say(g, s, .78, 1.26, '咦？去哪了？', 500 + Math.sin(s * 9) * 150, 520, 100, Math.sin(s * 11) * .08);
+    say(g, s, 1.34, 1.7, '呼——！！', 330, 220, 130, -.16, 12);
+    say(g, s, 1.8, 2.42, '嗡嗡嗡嗡…', 500, 830, 84, -.08);
+    say(g, s, 2.5, 2.97, '回來啦！', 300, 225, 116);
+  }
+
+  Object.assign(STORY.paint, { A: rush, D: snow, Q: snake, M: coaster, I: piano, J: feint, O: rope, T: boomerang });
+  Object.assign(STORY.sounds, {
+    A: at => { for (let s = .05; s < .95; s += .09) tone(95, at(s), .08, .2); slide(260, 1100, at(1.02), .45, .09, 'triangle'); [1.35, 1.48, 1.61].forEach((s, i) => chime(1318.5 + i * 260, at(s), .22, .07)); slide(900, 200, at(1.7), .32, .07, 'triangle'); tone(70, at(2.05), .3, .5); noise(at(2.08), .5, .3, 500, 3600); },
+    D: at => { for (let s = .05; s < 1.0; s += .12) noise(at(s), .14, .1 + s * .08, 1400, 900); noise(at(1.05), .35, .35, 900, 250); tone(110, at(1.05), .25, .35); slide(300, 1200, at(1.8), .4, .07, 'sine'); tone(65, at(2.45), .35, .5); noise(at(2.45), .3, .3, 2400, 600); noise(at(2.8), .2, .2, 2600); },
+    Q: at => { [0, .45, .9].forEach((s, i) => noise(at(s), .4, .22, i % 2 ? 2400 : 600, i % 2 ? 600 : 2400)); slide(500, 1600, at(1.36), .55, .07, 'sine'); tone(90, at(2.0), .22, .4); noise(at(2.0), .1, .2, 3500); noise(at(2.45), .3, .32, 700, 3600); [1568, 2093].forEach((f, i) => chime(f, at(2.52 + i * .1), .3, .09)); },
+    M: at => { for (let s = .04; s < .95; s += .08) { noise(at(s), .035, .2, 1500); tone(180 + s * 250, at(s), .04, .07); } [1.05, 1.2, 1.32].forEach(s => tone(520, at(s), .09, .1)); slide(1300, 260, at(1.42), .34, .08, 'triangle'); noise(at(1.42), .9, .28, 500, 3800); slide(400, 1100, at(1.76), .22, .07, 'sine'); slide(1100, 350, at(1.98), .22, .07, 'sine'); slide(300, 1400, at(2.38), .4, .07, 'sine'); },
+    I: at => { [[.25, 523.25], [.5, 659.25], [.75, 783.99], [1.0, 987.77]].forEach(([s, f]) => chime(f, at(s), .4, .17)); [987.77, 880, 783.99, 698.46, 659.25, 587.33, 523.25].forEach((f, i) => chime(f, at(1.18 + i * .1), .2, .12)); slide(520, 1560, at(1.8), .45, .06, 'sine'); [261.63, 329.63, 392, 523.25, 659.25].forEach(f => chime(f, at(2.45), 1.1, .1)); },
+    J: at => { for (let s = .05; s < .7; s += .13) tone(130, at(s), .1, .18); slide(620, 700, at(.8), .3, .08, 'triangle'); slide(520, 190, at(1.22), .45, .1, 'triangle'); chime(1568, at(1.82), .2, .13); chime(1760, at(2.17), .2, .13); slide(300, 180, at(2.42), .2, .12, 'sine'); noise(at(2.62), .3, .34, 350, 3200); tone(80, at(2.9), .25, .45); },
+    O: at => { for (let s = .06; s < .75; s += .17) tone(330, at(s), .08, .1); noise(at(.82), .6, .22, 500, 1500); for (let i = 0; i < 4; i++) slide(i % 2 ? 620 : 420, i % 2 ? 420 : 620, at(.84 + i * .13), .13, .08, 'triangle'); slide(1200, 200, at(1.42), .36, .1, 'sine'); slide(140, 760, at(1.78), .34, .2, 'sine'); slide(300, 90, at(2.3), .27, .13, 'triangle'); slide(140, 1000, at(2.58), .32, .18, 'sine'); },
+    T: at => { for (let i = 0, s = .03; s < .44; i++, s += Math.max(.025, .07 - i * .006)) noise(at(s), .05, .14 + i * .03, 900 + i * 200);noise(at(.45), .3, .28, 700, 3000); [.85, 1.05].forEach(s => tone(700, at(s), .1, .09)); noise(at(1.28), .34, .45, 3000, 400); for (let s = 1.75; s < 2.45; s += .08) noise(at(s), .06, .08 + (s - 1.75) * .2, 1200); slide(300, 900, at(2.45), .4, .07, 'triangle'); }
   });
-}
+})();
 
-function rollBoomerang(g, p, t, frame, color) {
-  for (let i = 0; i < 55; i++) { g.fillStyle = `rgba(255,255,255,${.25 + .55 * Math.abs(Math.sin(t * 3 + i))})`; g.beginPath(); g.arc(rnd(i) * 1000, rnd(i + 80) * 1000, 2 + rnd(i + 2) * 3, 0, Math.PI * 2); g.fill(); }
-  for (let i = 1; i <= 22; i++) { // 金色飛行軌跡
-    const o = boomerangAt(clamp(p - i * .011));
-    if (!o) continue;
-    g.fillStyle = `rgba(255,218,125,${.6 * (1 - i / 23) * (1 - clamp((p - .88) / .12))})`; g.beginPath(); g.arc(o[0], o[1], Math.max(4, o[2] * .3 * (1 - i / 26)), 0, Math.PI * 2); g.fill();
+// 過場劇情：14～20（約 3 秒三段劇情，時間以秒寫）
+(() => {
+  const { LENGTH, toss, span, pressed, ball, impact, say, jolt, speedStreaks } = STORY.tools;
+  const smooth = u => u * u * (3 - 2 * u);
+  const unwind = u => (1 - u) ** 2;
+  const confetti = (g, x, y, u, s, count = 44) => {
+    if (u <= 0 || u >= 1) return;
+    for (let i = 0; i < count; i++) {
+      const a = -Math.PI / 2 + (rnd(i) - .5) * 2.8, d = easeOut(u) * (220 + rnd(i + 3) * 500);
+      g.save(); g.translate(x + Math.cos(a) * d, y + Math.sin(a) * d + u * u * 340); g.rotate(s * 12 * (rnd(i + 8) - .5) + i);
+      g.globalAlpha = 1 - u * u; g.fillStyle = ['#f3da94', '#ffffff', '#e0526b', '#58b98a', '#6fa8ff'][i % 5]; g.fillRect(-12, -6, 24, 11); g.restore();
+    }
+  };
+  const smallBox = (g, x, y, size, wobble, lid, glow) => { g.save(); g.translate(x, y); g.scale(size, size); giftBox(g, 0, -290, wobble, lid, glow); g.restore(); };
+
+  /* 14 禮物盒：三個盒子，球藏進中間 → 快速換位置「猜猜在哪盒」 → 中間狂震，炸開跳出 */
+  function gift(g, p, t, frame, color) {
+    const s = p * LENGTH, slots = [195, 500, 805], floor = 890;
+    jolt(g, s, [2.32], 24);
+    g.fillStyle = '#d9b35c26'; g.fillRect(0, floor - 4, 1000, 200);
+    // 兩次交換：左↔中、中↔右
+    const swaps = [[.82, 1.18, 0, 1], [1.24, 1.6, 1, 2], [1.66, 1.98, 0, 2]];
+    const where = [0, 1, 2], pos = [slots[0], slots[1], slots[2]], lift = [0, 0, 0];
+    for (const [from, to, a, b] of swaps) {
+      const A = where.indexOf(a), B = where.indexOf(b);
+      if (s >= to) { where[A] = b; where[B] = a; pos[A] = slots[b]; pos[B] = slots[a]; }
+      else if (s >= from) { const u = smooth(span(s, from, to)); pos[A] = lerp(slots[a], slots[b], u); pos[B] = lerp(slots[b], slots[a], u); lift[A] = -Math.sin(u * Math.PI) * 150; lift[B] = Math.sin(u * Math.PI) * 45; break; }
+    }
+    // 第 1 號盒子藏著球，最後回到中間
+    const winner = 1, grow = smooth(span(s, 2.0, 2.3));
+    if (s < .7) { // 球跳進中間盒子
+      const u = span(s, .08, .68), q = toss(u, [500, 180, 120], [500, floor - 250, 70], 130);
+      pos.forEach((x, i) => smallBox(g, x, floor, .55, 0, i === winner ? 1 - span(s, .62, .7) : 0, i === winner ? .35 : 0));
+      paintBall3d(g, q[0], q[1], q[2], color, '?', -u * 8, u * 3, 0);
+    } else if (s < 2.32) {
+      [1, 0, 2].sort((a, b) => lift[a] - lift[b]).forEach(i => {
+        const shake = i === winner && s >= 2.0 ? Math.sin(s * 75) * .09 * grow : 0, hop = i === winner && s >= 2.0 ? Math.abs(Math.sin(s * 30)) * 55 * grow : 0;
+        const x = i === winner ? lerp(pos[i], 500, grow) : pos[i] + (pos[i] < 500 ? -1 : pos[i] > 500 ? 1 : (i ? 1 : -1)) * grow * 320;
+        smallBox(g, x, floor + lift[i] - hop, i === winner ? lerp(.55, .9, grow) : .55, shake, 0, i === winner ? grow * .5 : 0);
+      });
+    } else {
+      const u = span(s, 2.32, LENGTH);
+      smallBox(g, 500, floor + u * u * 330, .9, 0, easeOut(span(s, 2.32, 2.52)), 1 - u * .6);
+      confetti(g, 500, 650, span(s, 2.32, 3.02), s, 60);
+      const q = toss(u, [500, 720, 100], [500, 590, 300], 390), k = unwind(u);
+      paintBall3d(g, q[0], q[1], q[2], color, '?', -k * Math.PI * 4, 0, k * 1.2);
+    }
+    if (s >= .8 && s < 2.0) speedStreaks(g, t, pos[1] > 500 ? 1 : -1, .22);
+    say(g, s, .1, .68, '躲進去囉～', 270, 240, 90);
+    say(g, s, .84, 1.98, '猜猜在哪一盒？', 500, 230, 100, -.08, 5);
+    say(g, s, 2.02, 2.31, '喀喀喀喀！', 500, 240, 104, -.1, 14);
+    say(g, s, 2.36, 2.97, '啵——！', 250, 240, 136, -.2);
   }
-  const b = boomerangAt(p);
-  if (b) {
-    const [x, y, r] = b, rest = (1 - p) ** 1.3;
-    paintBall3d(g, x, y, Math.max(20, r), color, '?', -rest * Math.PI * 2, rest * Math.PI * 8, Math.sin(p * 14) * .4 * (1 - p));
+
+  /* 15 聖誕雪橇：雪橇飛過，球掉下來 → 在屋頂上蹦蹦跳 → 雪橇折回來一撈，帶著繞一圈拋向鏡頭 */
+  const ROOFS = [[110, 880], [330, 940], [700, 925], [895, 870]];
+  function sleighRide(g, p, t, frame, color) {
+    const s = p * LENGTH;
+    jolt(g, s, [.98, 1.38], 16);
+    g.fillStyle = '#fff2c4'; g.beginPath(); g.arc(800, 250, 100, 0, Math.PI * 2); g.fill();
+    for (let i = 0; i < 60; i++) { g.fillStyle = `rgba(255,255,255,${.35 + .6 * Math.abs(Math.sin(t * 3 + i))})`; g.beginPath(); g.arc(rnd(i) * 1000, rnd(i + 70) * 760, 2 + rnd(i + 2) * 3, 0, Math.PI * 2); g.fill(); }
+    for (const [x, top] of ROOFS) { g.fillStyle = '#0a1430'; g.beginPath(); g.moveTo(x - 130, 1080); g.lineTo(x - 130, top + 70); g.lineTo(x, top - 20); g.lineTo(x + 130, top + 70); g.lineTo(x + 130, 1080); g.fill(); g.strokeStyle = '#eef5ff'; g.lineWidth = 16; g.beginPath(); g.moveTo(x - 130, top + 70); g.lineTo(x, top - 20); g.lineTo(x + 130, top + 70); g.stroke(); g.fillStyle = '#f6c75f'; g.fillRect(x - 22, top + 90, 44, 52); }
+    // 第一趟：右到左
+    if (s < .8) sleigh(g, lerp(1250, -340, s / .8), 270 - Math.sin(s / .8 * Math.PI) * 60, t);
+    // 第二趟：從左邊折回來（鏡像）
+    const back = span(s, 1.55, 2.5), sx = lerp(-330, 1280, back), sy = 640 - Math.sin(back * Math.PI) * 330;
+    if (s >= 1.55 && s < 2.5) { g.save(); g.translate(sx, sy); g.scale(-1, 1); sleigh(g, 0, 0, t); g.restore(); }
+    let pos = null, roll = s * 9, yaw = s * 3, tilt = 0;
+    if (s >= .34 && s < .98) { const u = span(s, .34, .98); pos = [lerp(620, 330, u), lerp(250, 860, u * u), lerp(38, 70, u)]; }
+    else if (s >= .98 && s < 1.38) pos = toss(span(s, .98, 1.38), [330, 860, 70], [700, 845, 80], 300);
+    else if (s >= 1.38 && s < 1.9) pos = toss(span(s, 1.38, 1.9), [700, 845, 80], [lerp(-330, 1280, span(1.9, 1.55, 2.5)) - 70, 640 - Math.sin(span(1.9, 1.55, 2.5) * Math.PI) * 330 - 70, 70], 260);
+    else if (s >= 1.9 && s < 2.34) pos = [sx - 70, sy - 80 - Math.abs(Math.sin(s * 20)) * 16, 70];
+    else if (s >= 2.34) { const u = span(s, 2.34, LENGTH), from = [lerp(-330, 1280, span(2.34, 1.55, 2.5)) - 70, 640 - Math.sin(span(2.34, 1.55, 2.5) * Math.PI) * 330 - 80, 70]; pos = toss(u, from, [500, 590, 300], 200); const k = unwind(u); roll = -k * Math.PI * 4; yaw = k * 2; tilt = k; }
+    if (s >= 2.34) for (let i = 1; i < 18; i++) { const u = Math.max(0, span(s, 2.34, LENGTH) - i * .03); g.fillStyle = `rgba(255,218,125,${(1 - i / 18) * (1 - span(s, 2.7, 3))})`; star(g, lerp(sx - 70, 500, u) + (rnd(i) - .5) * 80, lerp(sy - 80, 590, u) + (rnd(i + 4) - .5) * 80, 16 * (1 - i / 22), i); }
+    impact(g, 330, 915, s, .98, 90, '255,255,255'); impact(g, 700, 905, s, 1.38, 90, '255,255,255');
+    if (pos) paintBall3d(g, pos[0], pos[1], pos[2], color, '?', roll, yaw, tilt);
+    snowfall(g, t, 36);
+    say(g, s, .05, .5, '叮鈴叮鈴～', 330, 560, 92, -.12);
+    say(g, s, .55, .96, '掉、掉下去了！', 330, 480, 88, -.12, 8);
+    say(g, s, 1.0, 1.5, '咚！咚！', 520, 430, 106, -.08);
+    say(g, s, 1.88, 2.32, '接住啦！', 300, 800, 106);
+    say(g, s, 2.4, 2.97, '送給你！', 290, 230, 118);
   }
-  if (p < .27) comicText(g, '咻～飛走了', 330, 235, 86, -.16);
-  else if (p < .42) comicText(g, '咦？去哪了？', 500 + Math.sin(frame * 2) * 60, 560, 100, Math.sin(frame) * .06);
-  else if (p < .8) comicText(g, '嗡嗡嗡…', 300, 800, 82, -.1);
-  else comicText(g, '回來啦！', 290, 225, 112, -.18, backOut(clamp((p - .8) / .12)));
-}
+
+  /* 16 煙囪：屋頂上卡在煙囪口扭啊扭 → 掉進去一路咕咚 → 滿身煤灰摔出壁爐，抖乾淨滾過來 */
+  function chimneyStory(g, p, t, frame, color) {
+    const s = p * LENGTH;
+    if (s < 1.15) { // 屋頂
+      jolt(g, s, [.4], 16);
+      for (let i = 0; i < 50; i++) { g.fillStyle = `rgba(255,255,255,${.3 + .6 * Math.abs(Math.sin(t * 3 + i))})`; g.beginPath(); g.arc(rnd(i) * 1000, rnd(i + 70) * 600, 2 + rnd(i + 2) * 3, 0, Math.PI * 2); g.fill(); }
+      g.fillStyle = '#3d2733'; g.beginPath(); g.moveTo(-40, 1080); g.lineTo(-40, 890); g.lineTo(500, 700); g.lineTo(1040, 890); g.lineTo(1040, 1080); g.fill();
+      g.strokeStyle = '#eef5ff'; g.lineWidth = 26; g.beginPath(); g.moveTo(-40, 890); g.lineTo(500, 700); g.lineTo(1040, 890); g.stroke();
+      let pos, squeeze = 0, tilt = 0;
+      if (s < .4) pos = toss(s / .4, [80, 200, 105], [500, 500, 118], 150);
+      else if (s < .92) { const u = span(s, .4, .92); tilt = Math.sin(u * 24) * .45; pos = [500 + Math.sin(u * 24) * 16, 500 + Math.abs(Math.sin(u * 12)) * 12, 118]; squeeze = .25; }
+      else { const u = span(s, .92, 1.1); pos = [500, lerp(500, 760, u * u), lerp(118, 90, u)]; }
+      ball(g, pos[0], pos[1], pos[2], color, s < .4 ? -s * 12 : 0, 0, tilt, -squeeze);
+      g.fillStyle = '#7a2c30'; g.fillRect(380, 560, 240, 210); g.strokeStyle = '#06122e'; g.lineWidth = 6; for (let row = 0; row < 5; row++) for (let col = 0; col < 3; col++) g.strokeRect(380 + col * 80, 560 + row * 42, 80, 42);
+      g.fillStyle = '#f2f7ff'; g.fillRect(360, 535, 280, 38);
+      impact(g, 500, 560, s, .92, 150, '255,214,120');
+      snowfall(g, t, 46);
+      say(g, s, .08, .38, '嘿咻～', 270, 240, 92);
+      say(g, s, .44, .9, '卡、卡住了！', 500, 260, 104, -.1, 10);
+      say(g, s, .94, 1.14, '噗通！', 700, 300, 118, .14);
+      return;
+    }
+    const bumping = s < 1.9;
+    jolt(g, s, [2.02], 26);
+    fireplace(g, t, bumping ? pressed(s, [1.3, 1.52, 1.74], .1) : 0);
+    if (bumping) {
+      const y = lerp(40, 440, span(s, 1.15, 1.9));
+      g.strokeStyle = '#ffe3a0'; g.lineWidth = 10;
+      for (let i = 1; i <= 3; i++) for (const side of [-1, 1]) { g.globalAlpha = 1 - i * .26; g.beginPath(); g.arc(500 + side * 20, y, 45 + i * 34 + Math.sin(s * 40) * 9, side > 0 ? -.55 : Math.PI - .55, side > 0 ? .55 : Math.PI + .55); g.stroke(); }
+      g.globalAlpha = 1;
+      for (let i = 0; i < 16; i++) { const v = (s * 2 + rnd(i)) % 1; g.fillStyle = `rgba(40,30,30,${1 - v})`; g.beginPath(); g.arc(360 + rnd(i + 8) * 280, 650 + v * 250, 5 + rnd(i + 1) * 12, 0, Math.PI * 2); g.fill(); }
+    } else {
+      let pos, roll = 0, yaw = 0, soot = .72;
+      if (s < 2.02) { const u = span(s, 1.9, 2.02); pos = [500, lerp(600, 815, u * u), 100]; }
+      else if (s < 2.4) { const shiver = s > 2.18 ? Math.sin(s * 85) * .35 * span(s, 2.18, 2.4) : 0; pos = [500 + shiver * 40, 815, 105]; yaw = shiver; soot = .72 * (1 - span(s, 2.25, 2.4)); }
+      else { const u = span(s, 2.4, LENGTH); pos = toss(u, [500, 815, 105], [500, 590, 300], 170); const k = unwind(u); roll = -k * Math.PI * 4; yaw = k; soot = 0; }
+      shadow(g, 500, 915, pos[2], .5);
+      ball(g, pos[0], pos[1], pos[2], color, roll, yaw, 0, pressed(s, [2.03], .1));
+      if (soot > .01) { g.fillStyle = `rgba(18,14,14,${soot})`; g.beginPath(); g.arc(pos[0], pos[1], pos[2] + 2, 0, Math.PI * 2); g.fill(); for (const dx of [-1, 1]) { g.fillStyle = '#fff'; g.beginPath(); g.arc(pos[0] + dx * 34, pos[1] - 12, s > 2.12 && s < 2.18 ? 3 : 20, 0, Math.PI * 2); g.fill(); g.fillStyle = '#06122e'; g.beginPath(); g.arc(pos[0] + dx * 34, pos[1] - 10, 8, 0, Math.PI * 2); g.fill(); } }
+      if (s >= 2.02 && s < 2.4) puff(g, 500, 890, span(s, 2.02, 2.4));
+      if (s >= 2.22 && s < 2.65) puff(g, 500, 815, span(s, 2.22, 2.65));
+    }
+    say(g, s, 1.18, 1.88, '咕咚…咕咚…咕咚…', 500, 215, 74, -.04, 8);
+    say(g, s, 2.0, 2.16, '砰！！', 300, 300, 140, -.2);
+    say(g, s, 2.17, 2.4, '咳、咳咳…', 700, 320, 94, .12, 8);
+    say(g, s, 2.5, 2.97, '聖誕快樂！', 500, 210, 104, -.08);
+  }
+
+  /* 17 聖誕樹：沿燈串滾下，一路點燈 → 啪！停電了 → 全樹彩光大爆亮，星星把球射向鏡頭 */
+  function treeShow(g, p, t, frame, color) {
+    const s = p * LENGTH, dark = s >= 1.45 && s < 2.12, party = s >= 2.12;
+    jolt(g, s, [1.45, 2.12], 18);
+    g.fillStyle = '#5d3a1e'; g.fillRect(455, 940, 90, 110);
+    for (const [top, bottom, half] of [[560, 975, 420], [400, 775, 320], [265, 565, 225], [175, 390, 140]]) { const leaf = g.createLinearGradient(500 - half, 0, 500 + half, 0); leaf.addColorStop(0, '#0e3b2b'); leaf.addColorStop(.5, '#1e6845'); leaf.addColorStop(1, '#0a2b20'); g.fillStyle = leaf; g.beginPath(); g.moveTo(500, top); g.lineTo(500 + half, bottom); g.quadraticCurveTo(500, bottom + 52, 500 - half, bottom); g.closePath(); g.fill(); }
+    const travel = clamp(s / 1.45) * .9;
+    const bulbs = (extra) => {
+      for (let i = 1; i < 30; i++) {
+        const v = i / 30, [x, y] = garlandAt(v), on = party || (!dark && travel >= v), hue = ['#ff5c6c', '#ffd45c', '#66e0a3', '#7fb6ff'][(i + (party ? Math.floor(s * 14) : 0)) % 4];
+        g.save(); if (on) { g.shadowColor = hue; g.shadowBlur = party ? 45 : 28; } g.fillStyle = on ? hue : '#5a6a66'; g.beginPath(); g.arc(x, y + 20, on ? (party ? 17 : 13) + Math.sin(s * 20 + i) * 2 : 10, 0, Math.PI * 2); g.fill(); g.restore();
+      }
+    };
+    g.strokeStyle = '#e8c466aa'; g.lineWidth = 5; g.beginPath(); for (let i = 0; i <= 60; i++) { const [x, y] = garlandAt(i / 60); i ? g.lineTo(x, y + 12) : g.moveTo(x, y + 12); } g.stroke();
+    bulbs();
+    if (!dark) { g.save(); g.shadowColor = '#ffdd77'; g.shadowBlur = party ? 90 : 40; g.fillStyle = '#ffe38c'; star(g, 500, 170, party ? 78 + Math.sin(s * 25) * 12 : 52, party ? s * 4 : 0); g.restore(); }
+    const [gx, gy] = garlandAt(travel), small = lerp(40, 88, travel);
+    let pos = [gx, gy - small * .5, small], roll = -s * 7, yaw = s * 4, tilt = s * 2;
+    if (dark) { pos = [gx + Math.sin(s * 45) * 5, gy - small * .5, small]; roll = -10; yaw = Math.sin(s * 9) * 1.1; tilt = 0; g.fillStyle = 'rgba(2,5,16,.82)'; g.fillRect(0, 0, 1000, 1080); }
+    else if (s >= 2.12 && s < 2.45) { const u = easeOut(span(s, 2.12, 2.45)); pos = [lerp(gx, 500, u), lerp(gy - 40, 200, u), lerp(small, 80, u)]; }
+    else if (s >= 2.45) { const u = span(s, 2.45, LENGTH); pos = toss(u, [500, 200, 80], [500, 590, 300], 60); const k = unwind(u); roll = -k * Math.PI * 4; yaw = k * 2; tilt = k; }
+    if (dark) { g.save(); g.shadowColor = '#fff3c4'; g.shadowBlur = 36; paintBall3d(g, pos[0], pos[1], pos[2], color, '?', 0, yaw, 0); g.restore(); g.fillStyle = 'rgba(2,5,16,.35)'; g.beginPath(); g.arc(pos[0], pos[1], pos[2] + 1, 0, Math.PI * 2); g.fill(); }
+    else paintBall3d(g, pos[0], pos[1], pos[2], color, '?', roll, yaw, tilt);
+    if (party) for (let b = 0; b < 4; b++) { const at = 2.14 + b * .17, u = (s - at) / .55; if (u > 0 && u < 1) { const cx = [220, 790, 330, 700][b], cy = [330, 300, 640, 600][b]; for (let i = 0; i < 18; i++) { const a = i / 18 * Math.PI * 2; g.strokeStyle = ['#ff7a88', '#ffd45c', '#66e0a3', '#7fb6ff'][b]; g.globalAlpha = 1 - u; g.lineWidth = 7; g.beginPath(); g.moveTo(cx + Math.cos(a) * 170 * easeOut(u) * .55, cy + Math.sin(a) * 170 * easeOut(u) * .55); g.lineTo(cx + Math.cos(a) * 170 * easeOut(u), cy + Math.sin(a) * 170 * easeOut(u) + u * u * 60); g.stroke(); } g.globalAlpha = 1; } }
+    snowfall(g, t, 30);
+    say(g, s, .1, 1.4, '叮叮噹～叮叮噹～', 250, 215, 68, -.18);
+    say(g, s, 1.47, 1.8, '啪！停電了？！', 500, 300, 96, -.06, 10);
+    say(g, s, 1.82, 2.1, '……（偷看）', 500, 480, 76, 0);
+    say(g, s, 2.14, 2.44, '亮燈啦——！', 740, 235, 104, .14);
+    say(g, s, 2.55, 2.97, '耶～！', 300, 230, 128);
+  }
+
+  /* 18 黑膠唱片：跟著唱片悠悠轉 → DJ 刷碟，球被甩來甩去 → 超高速旋轉，咻地飛出 */
+  function vinylShow(g, p, t, frame, color) {
+    const s = p * LENGTH, FRONT = Math.PI / 2;
+    // 球在唱片上的角度（秒 → 弧度），2.4 秒時剛好轉到正前方
+    const angle = v => {
+      if (v < .85) return FRONT - 7 * Math.PI + v * 3.4;
+      const a1 = FRONT - 7 * Math.PI + .85 * 3.4;
+      if (v < 1.55) return a1 + Math.sin((v - .85) / .7 * Math.PI * 5) * 1.15;
+      const u = (v - 1.55) / .85;
+      return lerp(a1, FRONT, u ** 1.7);
+    };
+    const place = v => { const a = angle(Math.min(v, 2.4)), depth = (Math.sin(a) + 1) / 2, r = 66 + depth * 55 + clamp(v / 2.4) * 18; return [500 + Math.cos(a) * 305, 775 + Math.sin(a) * 128 - r * .8, r]; };
+    const scratching = s >= .85 && s < 1.55;
+    jolt(g, s, scratching ? [.99, 1.13, 1.27, 1.41] : [], 12);
+    record(g, angle(Math.min(s, 2.4)) + (s > 1.55 ? s * s * 5 : 0));
+    g.strokeStyle = '#cfd6e6'; g.lineWidth = 16; g.lineCap = 'round'; g.beginPath(); g.moveTo(935, 470); g.lineTo(900, 640); g.lineTo(790 + (scratching ? Math.sin(s * 45) * 34 : 0), 735); g.stroke();
+    g.fillStyle = '#d9b35c'; g.beginPath(); g.arc(935, 470, 38, 0, Math.PI * 2); g.fill();
+    for (let i = 0; i < (s > 1.55 ? 22 : 9); i++) { const u = (s * (s > 1.55 ? 1.6 : .7) + rnd(i)) % 1; g.fillStyle = `rgba(243,218,148,${1 - u})`; g.font = `700 ${44 + rnd(i + 4) * 44}px Georgia, serif`; g.textAlign = 'center'; g.fillText(i % 2 ? '♪' : '♫', 110 + rnd(i + 9) * 780 + Math.sin(s * 6 + i) * 30, 690 - u * 520); }
+    let pos, roll, yaw, tilt = 0;
+    if (s < 2.4) { pos = place(s); yaw = angle(s) * 1.6; roll = 0; if (scratching) tilt = Math.cos((s - .85) / .7 * Math.PI * 5) * .7; shadow(g, pos[0], pos[1] + pos[2] * .9, pos[2], .55); if (s > 1.75) for (let k = 6; k > 0; k--) { const [ox, oy, or] = place(s - k * .028); g.globalAlpha = .075 * (7 - k) * span(s, 1.75, 2.0); g.fillStyle = color; g.beginPath(); g.arc(ox, oy, or * (1 - k * .06), 0, Math.PI * 2); g.fill(); } g.globalAlpha = 1; }
+    else { const u = span(s, 2.4, LENGTH); pos = toss(u, place(2.4), [500, 590, 300], 230); const k = unwind(u); roll = -k * Math.PI * 4; yaw = k * Math.PI * 4; }
+    if (s >= 1.9) focusLines(g, 500, 620, 400, 54, '#ffffff55', frame);
+    paintBall3d(g, pos[0], pos[1], pos[2], color, '?', roll, yaw, tilt);
+    say(g, s, .08, .82, '轉呀轉～♪', 290, 240, 92);
+    say(g, s, .88, 1.52, '唧唧～唧唧！', 500 + Math.sin((s - .85) / .7 * Math.PI * 5) * 170, 260, 100, Math.sin(s * 22) * .13);
+    say(g, s, 1.6, 1.98, '要加速了喔…', 300, 240, 86);
+    say(g, s, 2.0, 2.38, '超！高！速！', 500, 250, 108, -.08, 12);
+    say(g, s, 2.45, 2.97, '咻——！', 740, 240, 126, .16);
+  }
+
+  /* 19 聚光燈：燈光找球、球閃躲 → 兩盞燈左右包抄，球躲進黑暗 → 三燈齊亮抓到，害羞走到台前 */
+  const LIGHTS1 = [[0, 150, 380, 165], [.38, 700, 650, 170], [.6, 760, 700, 170], [.86, 270, 660, 170], [1.0, 270, 690, 170], [1.3, 200, 700, 175], [1.5, 430, 690, 175], [1.7, 460, 660, 150], [3, 460, 660, 150]];
+  const LIGHTS2 = [[0, 1200, 500, 160], [1.0, 1100, 550, 170], [1.3, 830, 640, 175], [1.5, 590, 690, 175], [1.7, 560, 660, 150], [3, 560, 660, 150]];
+  const HIDE = [[0, 780, 760, 100], [.38, 760, 735, 100], [.58, 240, 745, 105], [.86, 260, 715, 105], [1.04, 760, 600, 100], [1.18, 510, 720, 100], [1.5, 500, 720, 100], [1.72, 500, 460, 80], [2.1, 760, 500, 80]];
+  function spot(g, p, t, frame, color) {
+    const s = p * LENGTH;
+    jolt(g, s, [2.12], 22);
+    for (let i = 0; i < 9; i++) { const fold = g.createLinearGradient(i * 112, 0, i * 112 + 112, 0); fold.addColorStop(0, '#3a0b1a'); fold.addColorStop(.5, '#8d1d33'); fold.addColorStop(1, '#3a0b1a'); g.fillStyle = fold; g.fillRect(i * 112, 0, 113, 830); }
+    g.fillStyle = '#4a3116'; g.fillRect(0, 825, 1000, 255); g.fillStyle = '#d9b35c'; g.fillRect(0, 818, 1000, 10);
+    const lit = s >= 2.12;
+    let pos, roll = 0, yaw = 0;
+    if (s < 2.1) { pos = track(HIDE, s); yaw = (pos[0] - 500) / 150; }
+    else if (s < 2.45) { const u = easeOut(span(s, 2.1, 2.3)); pos = [lerp(760, 500, u), lerp(500, 720, u), 115]; yaw = Math.sin(s * 28) * .5 * (1 - span(s, 2.3, 2.45)); }
+    else { const u = span(s, 2.45, LENGTH); const bow = Math.sin(clamp(u / .35) * Math.PI) * 90; const q = toss(smooth(clamp((u - .3) / .7)), [500, 720, 115], [500, 590, 300], 110); pos = [q[0], q[1] + (u < .35 ? bow * .4 : 0), q[2]]; roll = u < .35 ? Math.sin(u / .35 * Math.PI) * .8 : -unwind(clamp((u - .35) / .65)) * Math.PI * 2; }
+    shadow(g, pos[0], lerp(890, 905, span(s, 2.5, 3)), pos[2]);
+    paintBall3d(g, pos[0], pos[1], pos[2], color, '?', roll, yaw, 0);
+    // 黑幕：另外畫在一張圖上，把被燈照到的地方挖掉
+    const shade = spot.canvas || (spot.canvas = Object.assign(document.createElement('canvas'), { width: 1000, height: 1080 }));
+    const sg = shade.getContext('2d');
+    sg.globalCompositeOperation = 'source-over'; sg.clearRect(0, 0, 1000, 1080);
+    sg.fillStyle = `rgba(2,4,14,${.94 * (1 - span(s, 2.5, 2.85))})`; sg.fillRect(0, 0, 1000, 1080);
+    sg.globalCompositeOperation = 'destination-out';
+    const beams = [];
+    if (s < 1.68 && s >= 0) beams.push(track(LIGHTS1, s));
+    if (s >= 1.0 && s < 1.68) beams.push(track(LIGHTS2, s));
+    if (lit) { const r = lerp(150, 460, span(s, 2.45, 2.9)); beams.push([500, 700, r], [430, 640, r * .8], [570, 640, r * .8]); }
+    for (const [lx, ly, lr] of beams) { const hole = sg.createRadialGradient(lx, ly, lr * .7, lx, ly, lr * 1.12); hole.addColorStop(0, 'rgba(0,0,0,1)'); hole.addColorStop(1, 'rgba(0,0,0,0)'); sg.fillStyle = hole; sg.fillRect(0, 0, 1000, 1080); }
+    g.drawImage(shade, 0, 0);
+    const from = lit ? [500, 120, 880] : [500, 880];
+    beams.forEach(([lx, ly, lr], i) => { const top = from[i % from.length]; g.fillStyle = `rgba(255,236,170,${.12 * (1 - span(s, 2.5, 2.8))})`; g.beginPath(); g.moveTo(top - 20, -40); g.lineTo(top + 20, -40); g.lineTo(lx + lr * .8, ly); g.lineTo(lx - lr * .8, ly); g.fill(); });
+    if (s >= 1.72 && s < 2.1) { const blink = Math.abs(s - 1.9) < .035 ? 3 : 15; for (const dx of [-1, 1]) { g.fillStyle = '#fff'; g.beginPath(); g.ellipse(pos[0] + dx * 30, pos[1] - 8, 16, blink, 0, 0, Math.PI * 2); g.fill(); g.fillStyle = '#06122e'; g.beginPath(); g.arc(pos[0] + dx * 30 + Math.sin(s * 14) * 5, pos[1] - 7, Math.min(blink, 7), 0, Math.PI * 2); g.fill(); } }
+    if (lit && s < 2.5) focusLines(g, 500, 700, 300, 60, '#ffffff88', frame);
+    say(g, s, .06, .56, '在哪裡？', 300, 215, 92);
+    say(g, s, .6, .98, '咻！躲開～', 700, 235, 92, .14);
+    say(g, s, 1.04, 1.5, '兩盞燈包抄！', 500, 220, 94, -.08, 6);
+    say(g, s, 1.74, 2.08, '……人呢？', 330, 760, 86);
+    say(g, s, 2.13, 2.46, '抓到你了！！', 500, 240, 112, -.1, 10);
+    say(g, s, 2.55, 2.97, '嘿嘿，出場啦～', 500, 215, 88, -.1);
+  }
+
+  /* 20 香檳：越搖越兇 → 「噗…」只冒一顆泡泡（落空） → 再猛搖，轟地噴泉把球沖上天，灑著金泡落下 */
+  function champagne(g, p, t, frame, color) {
+    const s = p * LENGTH;
+    jolt(g, s, [1.95], 30);
+    let by = 545, bx = 500, tiltB = 0;
+    if (s < .95) tiltB = Math.sin(s * 60) * .012 * (1 + s * 4);
+    else if (s >= 1.4 && s < 1.95) { const u = span(s, 1.4, 1.95); tiltB = Math.sin(s * 46) * (.08 + u * .13); bx = 500 + Math.sin(s * 31) * 70 * u; by = 545 - Math.abs(Math.sin(s * 23)) * 75 * u; }
+    else if (s >= 1.95) by = 545 + span(s, 2.15, 3) ** 2 * 660;
+    bottle(g, bx, by, tiltB);
+    const bubbleUp = (n, speed) => { for (let i = 0; i < n; i++) { const v = (s * speed + rnd(i)) % 1; g.strokeStyle = '#fff3c4bb'; g.lineWidth = 3; g.beginPath(); g.arc(bx + (rnd(i + 2) - .5) * 70, by + 300 - v * 290, 4 + rnd(i + 5) * 9, 0, Math.PI * 2); g.stroke(); } };
+    if (s < 1.95) {
+      bubbleUp(s < .95 ? 16 : s < 1.4 ? 5 : 34, s < 1.4 ? 1.5 : 3.4);
+      const hiccup = Math.sin(span(s, .98, 1.18) * Math.PI) * 46;
+      g.save(); g.translate(bx, by + 420); g.rotate(tiltB); g.fillStyle = '#c9a04f'; g.strokeStyle = '#06122e'; g.lineWidth = 6; g.beginPath(); g.rect(-34, -472 - hiccup - (s >= 1.4 ? span(s, 1.4, 1.95) * 30 : s < .95 ? s * 14 : 0), 68, 58); g.fill(); g.stroke(); g.restore();
+      if (s >= 1.1 && s < 1.42) { const u = span(s, 1.1, 1.42); g.fillStyle = '#ffe6a055'; g.strokeStyle = '#fff8d7'; g.lineWidth = 5; g.beginPath(); g.arc(500 + Math.sin(u * 9) * 40, 460 - u * 220, 20 + u * 24, 0, Math.PI * 2); g.fill(); g.stroke(); }
+    } else {
+      const u = span(s, 1.95, 2.35);
+      g.save(); g.translate(500 - u * 420, 470 - u * 620); g.rotate(-u * 11); g.fillStyle = '#c9a04f'; g.strokeStyle = '#06122e'; g.lineWidth = 6; g.beginPath(); g.rect(-34, -30, 68, 60); g.fill(); g.stroke(); g.restore();
+      bubbles(g, 500, Math.min(by, 930), 1.5, Math.round(130 * (1 - span(s, 2.3, 3) * .55)), s);
+      if (s < 2.35) { const rise = easeOut(span(s, 1.95, 2.3)), top = lerp(480, -150, rise); const foam = g.createLinearGradient(0, top, 0, 480); foam.addColorStop(0, 'rgba(255,248,215,.9)'); foam.addColorStop(1, 'rgba(255,226,140,.5)'); g.fillStyle = foam; g.beginPath(); g.moveTo(470, 480); g.quadraticCurveTo(430, (480 + top) / 2, 385, top); g.lineTo(615, top); g.quadraticCurveTo(570, (480 + top) / 2, 530, 480); g.fill(); }
+    }
+    let pos = null, roll = 0, yaw = 0, tilt = 0;
+    if (s >= 1.95 && s < 2.3) { const u = easeOut(span(s, 1.95, 2.3)); pos = [500, lerp(480, -190, u), lerp(60, 120, u)]; roll = -s * 20; yaw = s * 9; }
+    else if (s >= 2.42) { const u = span(s, 2.42, LENGTH); pos = [500, u < .75 ? lerp(-220, 640, (u / .75) ** 2) : lerp(640, 590, easeOut((u - .75) / .25)), lerp(150, 300, easeOut(u))]; const k = unwind(u); roll = -k * Math.PI * 4; tilt = k * 1.4; }
+    if (pos) paintBall3d(g, pos[0], pos[1], pos[2], color, '?', roll, yaw, tilt);
+    if (s >= 2.7) confetti(g, 500, 600, span(s, 2.7, 3.15), s, 30);
+    say(g, s, .08, .92, '嘶嘶嘶嘶…', 270, 270, 90, -.18, 8 * span(s, 0, .9));
+    say(g, s, 1.12, 1.4, '噗…就這樣？', 700, 300, 90, .12);
+    say(g, s, 1.46, 1.92, '再搖用力一點！', 320, 250, 92, -.14, 14);
+    say(g, s, 1.98, 2.4, '轟——！！', 270, 330, 124, -.18, 12);
+    say(g, s, 2.55, 2.97, '乾杯～！', 300, 230, 120);
+  }
+
+  Object.assign(STORY.paint, { E: gift, F: sleighRide, P: chimneyStory, K: treeShow, G: vinylShow, L: spot, H: champagne });
+  Object.assign(STORY.sounds, {
+    E: at => { slide(900, 350, at(.15), .45, .07, 'sine'); tone(180, at(.66), .15, .3); [.82, 1.24, 1.66].forEach((s, i) => { noise(at(s), .32, .22, 500 + i * 300, 2200 + i * 500); chime(784 + i * 131, at(s + .3), .18, .08); }); for (let s = 2.02, gap = .07; s < 2.3; s += gap, gap *= .88) { tone(260 + s * 100, at(s), .05, .14); noise(at(s), .035, .15, 1800); } tone(170, at(2.32), .18, .45); noise(at(2.32), .25, .3, 900, 3600); },
+    F: at => { for (let s = .02; s < .78; s += .1) { chime(2093, at(s), .12, .05); chime(2637, at(s + .05), .1, .035); } slide(1300, 380, at(.38), .55, .06, 'sine'); [[.98, 330], [1.38, 392]].forEach(([s, f]) => { tone(f, at(s), .18, .3); noise(at(s), .08, .14, 600); }); for (let s = 1.58; s < 2.4; s += .09) chime(2349, at(s), .1, .05); chime(1318.5, at(1.9), .3, .13); slide(400, 1300, at(2.34), .45, .07, 'sine'); },
+    P: at => { slide(300, 600, at(.05), .3, .1, 'sine'); tone(120, at(.4), .2, .35); for (let s = .46; s < .9; s += .09) slide(260, 330, at(s), .07, .08, 'triangle'); slide(700, 150, at(.92), .22, .14, 'sine'); [1.3, 1.52, 1.74].forEach((s, i) => { tone(150 - i * 28, at(s), .2, .35); noise(at(s), .12, .14, 380); }); noise(at(2.02), .4, .42, 1200, 200); tone(65, at(2.02), .3, .45); [2.18, 2.27].forEach(s => noise(at(s), .08, .2, 900, 500)); noise(at(2.3), .2, .2, 600, 2400); [1567.98, 1975.53, 2349.32].forEach((f, i) => chime(f, at(2.52 + i * .1), .3, .08)); },
+    K: at => { [523.25, 587.33, 659.25, 698.46, 783.99, 880, 987.77, 1046.5].forEach((f, i) => chime(f, at(.1 + i * .165), .25, .09)); tone(90, at(1.45), .3, .4); slide(600, 90, at(1.45), .3, .1, 'sawtooth'); [1.9].forEach(s => tone(988, at(s), .08, .07)); [523.25, 659.25, 783.99, 1046.5, 1318.5].forEach((f, i) => chime(f, at(2.12 + i * .045), .7, .09)); [2.2, 2.37, 2.54].forEach(s => noise(at(s), .2, .22, 2600, 700)); slide(1200, 300, at(2.45), .4, .05, 'sine'); },
+    G: at => { slide(200, 240, at(.05), .75, .08, 'triangle'); for (let i = 0; i < 5; i++) { slide(i % 2 ? 900 : 260, i % 2 ? 260 : 900, at(.87 + i * .134), .12, .07, 'sawtooth'); noise(at(.87 + i * .134), .11, .16, i % 2 ? 3000 : 1000, i % 2 ? 1000 : 3000); } slide(120, 900, at(1.56), .82, .09, 'triangle'); for (let s = 1.6; s < 2.36; s += .075) noise(at(s), .05, .08 + (s - 1.6) * .18, 3500); noise(at(2.4), .35, .32, 500, 3200); },
+    L: at => { for (let s = 0; s < 1.65; s += .09) noise(at(s), .05, .07 + s * .05, 320); noise(at(.4), .16, .2, 900, 2600); noise(at(.88), .16, .2, 2600, 900); [1.2, 1.34].forEach(s => tone(660, at(s), .08, .1)); [1.9].forEach(s => tone(1320, at(s), .05, .09)); tone(80, at(2.12), .35, .5); noise(at(2.12), .2, .26, 1500); [783.99, 987.77, 1318.5].forEach((f, i) => chime(f, at(2.55 + i * .11), .35, .09)); },
+    H: at => { noise(at(.05), .88, .15, 3000, 6000); tone(330, at(1.1), .09, .16); slide(520, 300, at(1.2), .22, .08, 'sine'); for (let s = 1.42; s < 1.92; s += .07) { tone(150 + s * 90, at(s), .06, .2); noise(at(s), .05, .12, 4000); } tone(150, at(1.95), .25, .55); noise(at(1.95), .6, .38, 1000, 5000); for (let i = 0; i < 20; i++) tone(900 + rnd(i) * 1500, at(2.05 + i * .035), .06, .05); slide(1500, 350, at(2.42), .4, .06, 'sine'); }
+  });
+})();
 
 const ROLLS = {
-  A: { no: 1, name: '正面衝刺', paint: rollRush, lines: true },
-  B: { no: 2, name: '天降彈跳', paint: rollDrop, lines: true },
-  C: { no: 3, name: '急速煞車', paint: rollBrake, lines: false },
-  D: { no: 4, name: '聖誕雪坡', paint: rollSnow, lines: false },
-  E: { no: 14, name: '禮物盒開箱', paint: rollGift, lines: true },
-  F: { no: 15, name: '聖誕雪橇', paint: rollSleigh, lines: false },
-  G: { no: 18, name: '黑膠唱片', paint: rollVinyl, lines: false },
-  H: { no: 20, name: '香檳開瓶', paint: rollChampagne, lines: false },
-  I: { no: 9, name: '鋼琴跳鍵', paint: rollPiano, lines: false },
-  J: { no: 11, name: '假動作', paint: rollFeint, lines: false, roll: 2.7 },
-  K: { no: 17, name: '聖誕樹燈道', paint: rollTree, lines: false },
-  L: { no: 19, name: '聚光燈尋球', paint: rollSpotlight, lines: false, roll: 2.7 },
-  M: { no: 6, name: '雲霄飛車', paint: rollCoaster, lines: false },
-  N: { no: 10, name: '彈珠台', paint: rollPinball, lines: false },
-  O: { no: 12, name: '走鋼索', paint: rollRope, lines: false },
-  P: { no: 16, name: '煙囪驚喜', paint: rollChimney, lines: false },
-  Q: { no: 5, name: 'S 形彎道', paint: rollSnake, lines: true },
-  R: { no: 7, name: '樓梯咚咚', paint: rollStairs, lines: false },
-  S: { no: 8, name: '彈簧床', paint: rollTrampoline, lines: false },
-  T: { no: 13, name: '迴力鏢', paint: rollBoomerang, lines: false }
+  A: { no: 1, name: '正面衝刺', lines: true, paint: STORY.paint.A, sound: STORY.sounds.A },
+  B: { no: 2, name: '天降彈跳', lines: true, paint: STORY.paint.B, sound: STORY.sounds.B },
+  C: { no: 3, name: '急速煞車', lines: false, paint: STORY.paint.C, sound: STORY.sounds.C },
+  D: { no: 4, name: '聖誕雪坡', lines: false, paint: STORY.paint.D, sound: STORY.sounds.D },
+  E: { no: 14, name: '禮物盒開箱', lines: true, paint: STORY.paint.E, sound: STORY.sounds.E },
+  F: { no: 15, name: '聖誕雪橇', lines: false, paint: STORY.paint.F, sound: STORY.sounds.F },
+  G: { no: 18, name: '黑膠唱片', lines: false, paint: STORY.paint.G, sound: STORY.sounds.G },
+  H: { no: 20, name: '香檳開瓶', lines: false, paint: STORY.paint.H, sound: STORY.sounds.H },
+  I: { no: 9, name: '鋼琴跳鍵', lines: false, paint: STORY.paint.I, sound: STORY.sounds.I },
+  J: { no: 11, name: '假動作', lines: false, paint: STORY.paint.J, sound: STORY.sounds.J },
+  K: { no: 17, name: '聖誕樹燈道', lines: false, paint: STORY.paint.K, sound: STORY.sounds.K },
+  L: { no: 19, name: '聚光燈尋球', lines: false, paint: STORY.paint.L, sound: STORY.sounds.L },
+  M: { no: 6, name: '雲霄飛車', lines: false, paint: STORY.paint.M, sound: STORY.sounds.M },
+  N: { no: 10, name: '彈珠台', lines: false, paint: STORY.paint.N, sound: STORY.sounds.N },
+  O: { no: 12, name: '走鋼索', lines: false, paint: STORY.paint.O, sound: STORY.sounds.O },
+  P: { no: 16, name: '煙囪驚喜', lines: false, paint: STORY.paint.P, sound: STORY.sounds.P },
+  Q: { no: 5, name: 'S 形彎道', lines: true, paint: STORY.paint.Q, sound: STORY.sounds.Q },
+  R: { no: 7, name: '樓梯咚咚', lines: false, paint: STORY.paint.R, sound: STORY.sounds.R },
+  S: { no: 8, name: '彈簧床', lines: false, paint: STORY.paint.S, sound: STORY.sounds.S },
+  T: { no: 13, name: '迴力鏢', lines: false, paint: STORY.paint.T, sound: STORY.sounds.T }
 };
 const byNumber = () => Object.keys(ROLLS).sort((a, b) => ROLLS[a].no - ROLLS[b].no);
 
@@ -2061,10 +2335,6 @@ function paintCut(g, t, n, kind = 'A') {
   if (hit >= 0 || ROLLS[kind].lines) focusLines(g, 500, 570, hit > 0 ? 390 : 430 - 90 * p, 90, hit > 0 ? '#ffffffd0' : '#ffffff55', frame);
 
   if (hit < 0) {
-    if (kind === 'B') { // 落地時震動
-      const jolt = Math.max(0, ...LANDINGS.map(([at]) => p >= at && p < at + .07 ? 1 - (p - at) / .07 : 0));
-      g.translate(0, Math.sin(t * 120) * jolt * 18);
-    }
     ROLLS[kind].paint(g, p, t, frame, color);
   } else {
     g.save(); g.translate(500, 570); g.rotate(hit * .5);
@@ -2112,31 +2382,12 @@ function slide(from, to, at, length, volume, type = 'sawtooth') {
   osc.start(at); osc.stop(at + length);
 }
 
-// 過場音效：每種滾法不同，停下時都是同一聲亮鈴
+// 過場音效：每種劇情不同，開球時都是同一聲亮鈴
 function cutSound(kind) {
-  if (!state.spinMusic || !audio) return;
-  const start = audio.currentTime + .12, span = rollSeconds(kind) - .12, when = p => start + p * span;
-  if (kind === 'B') LANDINGS.forEach(([p], k) => { tone(78 + k * 8, when(p), .22, .3 + k * .07); noise(when(p), .12, .18, 500); });
-  else if (kind === 'C') { noise(start, span * .46, .3, 350, 2600); slide(1500, 620, when(.46), span * .18, .07); noise(when(.46), span * .18, .22, 3200, 1800); }
-  else if (kind === 'D') { for (let p = 0; p < .84; p += .09) noise(when(p), .16, .08 + p * .16, 1400, 900); noise(when(.86), .16, .22, 2600); noise(when(1), .5, .4, 900, 250); }
-  else if (kind === 'E') { let p = 0, gap = .085; while (p < .53) { noise(when(p), .04, .2, 1800); tone(240 + p * 300, when(p), .05, .12); p += gap; gap = Math.max(.03, gap * .86); } tone(170, when(.55), .18, .4); noise(when(.55), .22, .25, 900, 3200); }
-  else if (kind === 'F') { for (let p = 0; p < .5; p += .075) { chime(2093, when(p), .12, .05); chime(2637, when(p + .035), .1, .035); } slide(1250, 420, when(.38), span * .6, .05, 'sine'); }
-  else if (kind === 'G') { slide(110, 520, start, span * .74, .08, 'triangle'); for (let p = 0; p < .74; p += .11) noise(when(p), .05, .1, 4200); noise(when(.76), span * .24, .3, 500, 3000); }
-  else if (kind === 'H') { noise(start, span * .44, .16, 3200, 7000); tone(165, when(.46), .2, .5); noise(when(.46), .14, .35, 1200); for (let i = 0; i < 18; i++) tone(900 + rnd(i) * 1500, when(.5 + i * .025), .06, .05); }
-  else if (kind === 'I') KEY_HOPS.forEach(([p, , , freq]) => chime(freq, when(p), .5, .17));
-  else if (kind === 'J') { for (let p = 0; p < .36; p += .08) tone(110, when(p), .1, .18); slide(520, 190, when(.55), span * .17, .1, 'triangle'); tone(1320, when(.75), .08, .15); noise(when(.81), span * .17, .32, 350, 3000); tone(90, when(.95), .25, .4); }
-  else if (kind === 'K') [523.25, 587.33, 659.25, 698.46, 783.99, 880, 987.77, 1046.5, 1174.66, 1318.51].forEach((freq, i) => chime(freq, when(i * .076), .25, .09));
-  else if (kind === 'L') { for (let p = 0; p < .72; p += .035) noise(when(p), .05, .05 + p * .09, 320); noise(when(.2), .14, .2, 900, 2600); noise(when(.46), .14, .2, 2600, 900); tone(80, when(.74), .35, .45); noise(when(.74), .2, .22, 1500); }
-  else if (kind === 'M') { for (let p = 0; p < .42; p += .045) { noise(when(p), .035, .2, 1500); tone(180 + p * 500, when(p), .04, .07); } noise(when(.56), span * .3, .3, 600, 3800); slide(900, 240, when(.56), span * .26, .06, 'triangle'); }
-  else if (kind === 'N') BUMPERS.forEach(([p], i) => { chime([1046.5, 1174.66, 1318.51, 1567.98, 1760][i], when(p), .3, .13); noise(when(p), .04, .14, 3000); });
-  else if (kind === 'O') { for (let p = 0; p < .32; p += .08) tone(330, when(p), .08, .1); for (let i = 0; i < 4; i++) slide(i % 2 ? 620 : 420, i % 2 ? 420 : 620, when(.35 + i * .065), span * .065, .08, 'triangle'); slide(300, 90, when(.76), span * .11, .12, 'triangle'); slide(140, 900, when(.87), .3, .16, 'sine'); }
-  else if (kind === 'P') { [0, 1, 2].forEach(i => { tone(150 - i * 28, when(.03 + i * .15), .2, .35); noise(when(.03 + i * .15), .12, .14, 380); }); noise(when(.58), .45, .42, 1200, 200); tone(65, when(.58), .35, .45); [1567.98, 1975.53, 2349.32].forEach((f, i) => chime(f, when(.8 + i * .045), .3, .07)); }
-  else if (kind === 'Q') { for (let i = 0; i < 4; i++) noise(when(i * .205), span * .2, .22, i % 2 ? 2400 : 600, i % 2 ? 600 : 2400); [.2, .42, .64].forEach(p => noise(when(p), .08, .12, 4000)); noise(when(.84), span * .16, .3, 500, 3200); }
-  else if (kind === 'R') STAIR_HOPS.slice(1).forEach(([p], k) => { tone([392, 349.23, 329.63, 293.66, 196][k], when(p), .22, .3); noise(when(p), .06, .12, 450); });
-  else if (kind === 'S') { slide(130, 520, when(.17), .26, .18, 'sine'); slide(150, 780, when(.51), .3, .2, 'sine'); slide(520, 1700, when(.55), span * .12, .06, 'sine'); slide(1500, 280, when(.79), span * .18, .08, 'sine'); tone(80, when(.96), .25, .4); }
-  else if (kind === 'T') { noise(start, span * .26, .24, 700, 2800); for (let p = .43; p < .86; p += .045) noise(when(p), .06, .06 + (p - .43) * .45, 900, 1600); slide(300, 900, when(.8), span * .19, .07, 'triangle'); }
-  else { let at = start, gap = .13; while (at < when(1) - .1) { tone(95, at, .09, .22); at += gap; gap = Math.max(.055, gap * .93); } }
-  [523.25, 659.25, 783.99, 1046.5].forEach(f => chime(f, when(1), 1.1, .1));
+  if (!state.spinMusic || !audio || usingOwnTrack()) return; // 自選音檔涵蓋整段動畫，不再疊上合成音效
+  const start = audio.currentTime + .12, span = rollSeconds(kind) - .12, scale = span / STORY.length;
+  ROLLS[kind].sound(sec => start + sec * scale);
+  [523.25, 659.25, 783.99, 1046.5].forEach(f => chime(f, start + span, 1.1, .1));
 }
 
 // 播完回呼 done；開球畫面在過場收起前就先準備好
@@ -2160,8 +2411,7 @@ function draw() {
   busy = true; current = null; guessing = false;
   stopMusic(); showBall(null); render();
   const n = pool[crypto.getRandomValues(new Uint32Array(1))[0] % pool.length];
-  const spin = spinSound();
-  const kind = nextRoll();
+  const kind = nextRoll(), spin = spinSound(kind);
   setTimeout(() => cutIn(n, () => {
     busy = false;
     current = n; revealed = !state.guess;
@@ -2313,13 +2563,29 @@ $('voice').onchange = e => { state.voice = e.target.checked; save(); };
 $('rollOrder').value = state.rollOrder || 'random';
 $('rollOrder').onchange = e => { state.rollOrder = e.target.value; save(); };
 // 轉球曲目設定
+function ownNote() {
+  const total = ownTrack.buffer.duration, played = ownSeconds();
+  const cut = total > played + .05 ? `只播前 ${played} 秒後淡出，` : '';
+  const when = !fixedReveal() ? `開球會配合在第 ${played.toFixed(1)} 秒左右（音檔太短時會稍晚一點）`
+    : total < OWN_FIXED_SECONDS - .05 ? `音樂約第 ${total.toFixed(1)} 秒播完，第 ${OWN_FIXED_SECONDS} 秒左右開球` : `第 ${OWN_FIXED_SECONDS} 秒左右開球`;
+  const roll = stretchedRoll(), reveal = fixedReveal() ? OWN_FIXED_SECONDS : played;
+  const split = roll ? `；轉球約 ${Math.max(1.2, reveal - roll).toFixed(1)} 秒、過場動畫約 ${roll.toFixed(1)} 秒` : '';
+  return `長度 ${total.toFixed(1)} 秒，${cut}${when}${split}；過場合成音效不會疊上去。`;
+}
 function renderTunes() {
   const options = Object.entries(TUNES).map(([key, tune]) => [key, tune.name]);
   if (ownTrack) options.push(['own', `自選：${ownTrack.name}`]);
   $('spinTune').replaceChildren(...options.map(([key, name]) => new Option(name, key)));
   $('spinTune').value = options.some(([key]) => key === state.spinTune) ? state.spinTune : 'jingle';
+  $('ownReveal').value = fixedReveal() ? 'fixed' : 'match';
+  $('ownReveal').disabled = !usingOwnTrack();
+  $('ownStretch').checked = state.ownStretch === true;
+  $('ownStretch').disabled = !usingOwnTrack();
+  $('tuneStatus').textContent = usingOwnTrack() ? ownNote() : '';
 }
-$('spinTune').onchange = e => { state.spinTune = e.target.value; save(); };
+$('spinTune').onchange = e => { state.spinTune = e.target.value; save(); renderTunes(); };
+$('ownReveal').onchange = e => { state.ownReveal = e.target.value; save(); renderTunes(); };
+$('ownStretch').onchange = e => { state.ownStretch = e.target.checked; save(); renderTunes(); };
 let trying = false;
 $('tuneTry').onclick = () => {
   const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -2337,17 +2603,128 @@ $('tuneFile').onchange = async e => {
   let buffer, bytes;
   try { bytes = await file.arrayBuffer(); buffer = await decodeAudio(bytes.slice(0)); }
   catch { $('tuneStatus').textContent = '這個檔案無法播放，請改用 MP3、M4A 或 WAV。'; return; }
-  ownTrack = { name: file.name, buffer };
+  ownTrack = { name: file.name, buffer, bytes };
   state.spinTune = 'own'; save(); renderTunes();
   try {
     await fileStore('readwrite', store => store.put({ name: file.name, bytes }, 'spin'));
-    $('tuneStatus').textContent = '已換成自選音檔（從開頭播 3 秒，存在這台電腦的瀏覽器）。';
+    $('tuneStatus').textContent = `已換成自選音檔（存在這台電腦的瀏覽器）。${ownNote()}`;
   } catch { $('tuneStatus').textContent = '現在可以播放，但瀏覽器存不起來，重新整理後要再選一次。'; }
 };
 renderTunes();
 fileStore('readonly', store => store.get('spin'))
-  .then(async saved => { if (saved) { ownTrack = { name: saved.name, buffer: await decodeAudio(saved.bytes) }; renderTunes(); } })
+  .then(async saved => { if (saved) { ownTrack = { name: saved.name, bytes: saved.bytes, buffer: await decodeAudio(saved.bytes.slice(0)) }; renderTunes(); } })
   .catch(() => {});
+
+/* ---------- 設定匯出／匯入（換電腦用） ---------- */
+const BACKUP_TYPE = 'christmas-music-bingo-settings';
+const AUDIO_LIMIT = 15 * 1024 * 1024;
+
+const toBase64 = bytes => new Promise((resolve, reject) => {
+  const reader = new FileReader();
+  reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
+  reader.onerror = () => reject(reader.error);
+  reader.readAsDataURL(new Blob([bytes]));
+});
+const fromBase64 = text => Uint8Array.from(atob(text), c => c.charCodeAt(0)).buffer;
+
+async function buildBackup() {
+  const { guess, voice, spinMusic, max, text } = state;
+  return {
+    type: BACKUP_TYPE, version: 1,
+    settings: { guess, voice, spinMusic, max, spinTune: state.spinTune || 'jingle', ownReveal: fixedReveal() ? 'fixed' : 'match', ownStretch: state.ownStretch === true, rollOrder: state.rollOrder || 'random', theme: state.theme === 'light' ? 'light' : 'night' },
+    songs: state.songs,
+    songsText: text || songLines(state.songs),
+    audio: ownTrack ? { name: ownTrack.name, data: await toBase64(ownTrack.bytes) } : null
+  };
+}
+
+// 檢查並整理匯入內容；有任何問題就丟出說明，這時完全不會改到現有設定
+async function readBackup(raw) {
+  let data;
+  try { data = JSON.parse(raw); } catch { throw new Error('這個檔案讀不出來，不是設定檔。'); }
+  if (data?.type !== BACKUP_TYPE) {
+    throw new Error(data?.['1']?.id ? '這是歌單檔 songs.json，不是設定檔。請用「匯出設定檔」產生的檔案。' : '這不是本遊戲的設定檔。');
+  }
+  if (data.version !== 1) throw new Error('設定檔版本不同，這個網頁讀不了。請先更新網頁。');
+  const songs = {};
+  for (const [n, song] of Object.entries(data.songs || {})) {
+    if (Number(n) >= 1 && Number(n) <= 75 && /^[A-Za-z0-9]{22}$/.test(song?.id)) songs[n] = { id: song.id, title: String(song.title || '').replace(/\s+/g, ' ').trim() };
+  }
+  const from = data.settings || {}, pick = (value, allowed, fallback) => allowed.includes(value) ? value : fallback;
+  const settings = {
+    guess: from.guess !== false, voice: from.voice === true, spinMusic: from.spinMusic !== false,
+    max: pick(from.max, [20, 25, 50, 75], 20),
+    spinTune: pick(from.spinTune, [...Object.keys(TUNES), 'own'], 'jingle'),
+    ownReveal: pick(from.ownReveal, ['match', 'fixed'], 'match'),
+    ownStretch: from.ownStretch === true,
+    rollOrder: pick(from.rollOrder, ['random', 'loop'], 'random'),
+    theme: pick(from.theme, ['night', 'light'], 'night')
+  };
+  let track = null;
+  if (data.audio) {
+    try {
+      const bytes = fromBase64(data.audio.data);
+      if (bytes.byteLength > AUDIO_LIMIT) throw new Error();
+      track = { name: String(data.audio.name || '自選音檔').slice(0, 120), bytes, buffer: await decodeAudio(bytes.slice(0)) };
+    } catch { throw new Error('設定檔裡的音檔損壞或這個瀏覽器不能播放，所以沒有匯入。'); }
+  }
+  const text = typeof data.songsText === 'string' ? data.songsText.slice(0, 20000) : songLines(songs);
+  return { settings, songs, text: Object.keys(songs).length ? text : '', track };
+}
+
+async function applyBackup({ settings, songs, text, track }) {
+  const rangeChanged = settings.max !== state.max;
+  Object.assign(state, settings);
+  if (Object.keys(songs).length) Object.assign(state, { songs, text });
+  let stored = true;
+  if (track) {
+    ownTrack = track;
+    try { await fileStore('readwrite', store => store.put({ name: track.name, bytes: track.bytes }, 'spin')); }
+    catch { stored = false; }
+  }
+  if (state.spinTune === 'own' && !ownTrack) state.spinTune = 'jingle';
+  save();
+  $('guess').checked = state.guess; $('voice').checked = state.voice; $('spinMusic').checked = state.spinMusic;
+  $('rollOrder').value = state.rollOrder; $('max').value = String(state.max); $('auto').value = '0';
+  renderTunes(); applyTheme();
+  if (!state.guess) revealed = true;
+  if (rangeChanged) restart();
+  else {
+    if (current && state.songs[current]) loadTrack(state.songs[current].id, false); else stopMusic();
+    render(); showBall(current);
+  }
+  fetchTitles();
+  return stored;
+}
+
+$('backupOut').onclick = async () => {
+  try {
+    const backup = await buildBackup();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(backup)], { type: 'application/json' }));
+    a.download = 'music-bingo-settings.json'; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    $('backupStatus').textContent = `已匯出 music-bingo-settings.json：歌單 ${Object.keys(backup.songs).length} 首${backup.audio ? `、音檔「${backup.audio.name}」` : '（沒有自選音檔）'}。請自行保存，不要放到公開網站。`;
+  } catch { $('backupStatus').textContent = '匯出失敗，請再試一次。'; }
+};
+$('backupIn').onclick = () => $('backupFile').click();
+$('backupFile').onchange = async e => {
+  const file = e.target.files[0];
+  e.target.value = ''; // 同一個檔案可以再選一次
+  if (!file) return;
+  if (file.size > AUDIO_LIMIT * 1.5) { $('backupStatus').textContent = '檔案太大，不是本遊戲的設定檔。'; return; }
+  $('backupStatus').textContent = '讀取中…';
+  try {
+    const next = await readBackup(await file.text());
+    const count = Object.keys(next.songs).length;
+    const note = state.drawn.length && next.settings.max !== state.max ? '\n號碼範圍不同，目前抽出的紀錄會清除。' : '';
+    if (!confirm(`要用這個設定檔取代目前的設定嗎？\n歌單：${count ? count + ' 首' : '沒有（保留目前歌單）'}\n自選音檔：${next.track ? next.track.name : '沒有（保留目前音檔）'}${note}`)) {
+      $('backupStatus').textContent = '已取消，設定沒有改變。'; return;
+    }
+    const stored = await applyBackup(next);
+    $('backupStatus').textContent = stored ? '匯入完成。請按「▶ 試聽」確認音樂，也檢查歌單。' : '設定已匯入，但瀏覽器存不起音檔，重新整理後要再匯入一次。';
+  } catch (error) { $('backupStatus').textContent = error.message || '匯入失敗，設定沒有改變。'; }
+};
 
 $('spinMusic').checked = state.spinMusic;
 $('spinMusic').onchange = e => { state.spinMusic = e.target.checked; save(); };
