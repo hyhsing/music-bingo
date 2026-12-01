@@ -59,6 +59,10 @@
   dialog::backdrop { background: #000a; }
   #settings { width: min(460px, 94vw); }
   #settings[open] { display: flex; flex-direction: column; gap: 12px; }
+  #settings select { max-width: 270px; }
+  #settings .upload input { font-size: 13px; max-width: 250px; }
+  #tuneStatus { margin: 0; font-size: 13px; min-height: 1em; }
+  #tuneStatus:empty { display: none; }
   #settings h3 { font-size: 14px; opacity: .7; border-top: 1px solid #b8892f55; padding-top: 10px; }
   dialog p { font-size: 14px; line-height: 1.7; color: #c8d1f5; margin: 8px 0; }
   textarea { width: 100%; height: 46vh; background: #060a22; color: #fff; border: 1px solid #ffffff33; border-radius: 10px; padding: 10px; font: 13px/1.7 ui-monospace, Menlo, monospace; white-space: pre; }
@@ -171,6 +175,28 @@
   /* 動漫風滾球過場 */
   #cutin { position: absolute; left: -4%; top: -4%; width: 108%; aspect-ratio: 1000 / 1080; z-index: 5; display: none; pointer-events: none; }
   #cutin.on { display: block; }
+  /* 抽出的號碼改成擺放的 3D 球，不再像按鈕 */
+  .mini { display: block; width: 100%; height: auto; border-radius: 50%; }
+  #board .line { justify-items: center; align-items: center; }
+  #board .cell, body.night #board .cell { width: 100%; max-width: 78px; aspect-ratio: 1; padding: 0; border-radius: 50%; display: grid; place-items: center;
+    background: radial-gradient(ellipse at 50% 62%, #00000040, #00000012 62%, transparent 70%); box-shadow: inset 0 3px 8px #0000002e, 0 1px 0 #e8c87740; }
+  #board .cell.hit, body.night #board .cell.hit { background: none; box-shadow: none; }
+  #board .cell.hit .mini { filter: drop-shadow(0 7px 6px #0009); transition: transform .2s; }
+  #board .cell.hit:hover .mini { transform: translateY(-4px); }
+  #board .cell.latest .mini { filter: drop-shadow(0 0 10px #ffd76a) drop-shadow(0 6px 5px #0008); }
+  #board .cell:hover, #history button:hover { filter: none; }
+  #history button, body.night #history button { background: none; border: 0; border-bottom: 1px solid #b8943f40; border-radius: 0; padding: 5px 2px; gap: 12px; }
+  #history button:hover span { text-decoration: underline; }
+  #history b { flex: 0 0 48px; }
+  #history .mini { filter: drop-shadow(0 4px 4px #0008); }
+  /* 開出的大球改用 3D */
+  #bigcanvas { display: none; width: 100%; height: 100%; }
+  .bigball.d3, body.night .bigball.d3 { background: none; box-shadow: 0 18px 38px #0008, 0 0 56px #ffd78a66; }
+  .bigball.d3::before, .bigball.d3::after { display: none; }
+  .bigball.d3 #bigcanvas { display: block; }
+  .bigball.d3 span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); border: 0; outline: 0; box-shadow: none; }
+  .bigball.d3.show { animation: pop3d .6s cubic-bezier(.2,1.6,.4,1) forwards; }
+  @keyframes pop3d { from { transform: translate(-50%, -60%) scale(.2); } to { transform: translate(-50%, 0) scale(1); } }
   @media (prefers-reduced-motion: reduce) { .lights { animation: none; } #snow { display: none; } }
 </style>
 </head>
@@ -188,7 +214,7 @@
   <section class="stage">
     <div class="machine">
       <canvas id="canvas" width="880" height="950"></canvas>
-      <div class="bigball" id="bigball"><span id="bigtext"></span></div>
+      <div class="bigball" id="bigball"><canvas id="bigcanvas" width="720" height="720" aria-hidden="true"></canvas><span id="bigtext"></span></div>
       <canvas id="cutin" width="1000" height="1080" aria-hidden="true"></canvas>
     </div>
     <div id="remain"></div>
@@ -239,7 +265,23 @@
   <h3>抽球</h3>
   <label><input type="checkbox" id="guess"> 先藏曲名（由主持人決定猜歌、公布）</label>
   <label><input type="checkbox" id="voice"> 語音報號</label>
-  <label><input type="checkbox" id="spinMusic"> 轉球音樂</label>
+  <label><input type="checkbox" id="spinMusic"> 轉球音樂和過場音效</label>
+  <div class="row">
+    <label>轉球曲目
+      <select id="spinTune"></select>
+    </label>
+    <button id="tuneTry">▶ 試聽</button>
+  </div>
+  <div class="row">
+    <label class="upload">放自己的音檔 <input type="file" id="tuneFile" accept="audio/*"></label>
+  </div>
+  <p id="tuneStatus" aria-live="polite"></p>
+  <label>過場順序
+    <select id="rollOrder">
+      <option value="random">隨機（全部播過才重來）</option>
+      <option value="loop">依編號輪流</option>
+    </select>
+  </label>
   <div class="row">
     <label>自動抽
       <select id="auto">
@@ -500,14 +542,125 @@ function drawGlobeSnow() {
   ctx.restore();
 }
 
+/* ---------- 球機裡的小球改成 3D 翻滾 ---------- */
+// 一次把所有小球畫在同一張 WebGL 拼圖上，再逐顆貼到球機畫布
+const drum3d = (() => {
+  const canvas = document.createElement('canvas'), gl = canvas.getContext('webgl');
+  if (!gl) return null;
+  const prog = makeBallProgram(gl);
+  gl.linkProgram(prog); gl.useProgram(prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const a = gl.getAttribLocation(prog, 'a');
+  gl.enableVertexAttribArray(a); gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 0, 0);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  gl.uniform1f(gl.getUniformLocation(prog, 'cap'), .66);
+  const uRot = gl.getUniformLocation(prog, 'rot'), uBase = gl.getUniformLocation(prog, 'base');
+  let labels = new Map();
+  function label(n) {
+    if (labels.has(n)) return labels.get(n);
+    const face = document.createElement('canvas'), pen = face.getContext('2d');
+    face.width = face.height = 256;
+    pen.fillStyle = '#fbf3dd'; pen.fillRect(0, 0, 256, 256);
+    pen.fillStyle = '#06122e'; pen.textAlign = 'center'; pen.textBaseline = 'middle';
+    pen.font = `800 160px ${NUM_FONT}`; pen.fillText(String(n), 128, 138);
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, face);
+    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+    labels.set(n, tex);
+    return tex;
+  }
+  return {
+    reset() { for (const tex of labels.values()) gl.deleteTexture(tex); labels = new Map(); },
+    render(list) {
+      const cell = Math.ceil(BALL * 2 * SCALE), cols = list.length > 25 ? 10 : 5, rows = Math.max(1, Math.ceil(list.length / cols));
+      if (canvas.width !== cols * cell || canvas.height < rows * cell) { canvas.width = cols * cell; canvas.height = rows * cell; }
+      gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+      const spots = list.map((b, i) => {
+        const x = (i % cols) * cell, y = Math.floor(i / cols) * cell, m = b.m, color = colorOf(b.n);
+        gl.viewport(x, canvas.height - y - cell, cell, cell);
+        gl.bindTexture(gl.TEXTURE_2D, label(b.n));
+        gl.uniformMatrix3fv(uRot, false, [m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]]);
+        gl.uniform3fv(uBase, [1, 3, 5].map(k => parseInt(color.slice(k, k + 2), 16) / 255));
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        return { x, y, cell };
+      });
+      return { canvas, spots };
+    }
+  };
+})();
+
+// 讓矩陣 m 繞著 (x, y, z) 軸轉 angle 弧度（畫面座標：x 向右、y 向上、z 朝觀眾）
+function turn(m, x, y, z, angle) {
+  const len = Math.hypot(x, y, z);
+  if (len < 1e-6 || !angle) return m;
+  x /= len; y /= len; z /= len;
+  const c = Math.cos(angle), s = Math.sin(angle), t = 1 - c;
+  const r = [t * x * x + c, t * x * y - s * z, t * x * z + s * y, t * x * y + s * z, t * y * y + c, t * y * z - s * x, t * x * z - s * y, t * y * z + s * x, t * z * z + c];
+  const out = [];
+  for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) out.push(r[i * 3] * m[j] + r[i * 3 + 1] * m[3 + j] + r[i * 3 + 2] * m[6 + j]);
+  // 重新校正成正交矩陣，避免誤差累積讓球變形
+  const unit = v => { const l = Math.hypot(...v) || 1; return v.map(k => k / l); };
+  const a = unit(out.slice(0, 3));
+  const d = a[0] * out[3] + a[1] * out[4] + a[2] * out[5];
+  const b = unit([out[3] - d * a[0], out[4] - d * a[1], out[5] - d * a[2]]);
+  return [...a, ...b, a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+
+// 停下時號碼要朝哪裡：約四分之三斜斜朝向觀眾，其餘轉到背面
+function randomRest() {
+  const back = Math.random() < .22;
+  const tilt = back ? 2 + Math.random() * .9 : .12 + Math.random() * .9;
+  const dir = Math.random() * Math.PI * 2;
+  return [Math.sin(tilt) * Math.cos(dir), Math.sin(tilt) * Math.sin(dir), Math.cos(tilt)];
+}
+
+function newPose(b) {
+  b.face = randomRest();
+  const [x, y, z] = b.face;
+  let m = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  m = turn(m, 0, 0, 1, (Math.random() - .5) * 1.4); // 號碼本身歪一點
+  m = turn(m, -y, x, 0, Math.acos(z));
+  b.m = m;
+  b.spin = [0, 0, 0];
+}
+
+let wasBusy = false;
+function tumble(b) {
+  if (!b.m) newPose(b);
+  if (busy) {
+    for (let i = 0; i < 3; i++) b.spin[i] = b.spin[i] * .94 + (Math.random() - .5) * .07;
+    const wx = b.vy / BALL * .8 + b.spin[0], wy = b.vx / BALL * .8 + b.spin[1], wz = b.spin[2] * .6;
+    b.m = turn(b.m, wx, wy, wz, Math.min(.34, Math.hypot(wx, wy, wz)));
+  } else {
+    // 慣性慢慢停下，再很輕地靠到各自的停放角度（不轉正）
+    b.spin = b.spin.map(v => v * .9);
+    b.m = turn(b.m, ...b.spin, Math.hypot(...b.spin));
+    const ax = b.m[2], ay = b.m[5], az = b.m[8], [fx, fy, fz] = b.face;
+    const gap = Math.acos(Math.max(-1, Math.min(1, ax * fx + ay * fy + az * fz)));
+    b.m = turn(b.m, ay * fz - az * fy, az * fx - ax * fz, ax * fy - ay * fx, gap * .035);
+  }
+}
+
 function frame() {
   step();
+  if (busy && !wasBusy) for (const b of balls) b.face = randomRest(); // 每次攪拌後停在不同角度
+  wasBusy = busy;
   ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
   ctx.clearRect(0, 0, 880, 950);
   ctx.drawImage(backLayer, 0, 0, 880, 950);
-  for (const b of [...balls].sort((a, z) => a.y - z.y)) {
+  const ordered = [...balls].sort((a, z) => a.y - z.y);
+  ordered.forEach(tumble);
+  const atlas = drum3d && drum3d.render(ordered);
+  for (const [i, b] of ordered.entries()) {
     const { body, disc, gloss, c, size } = sprite(b.n);
-    ctx.drawImage(body, b.x - c, b.y - c, size, size);
+    ctx.drawImage(body, b.x - c, b.y - c, size, size); // 平面球身保留陰影
+    if (atlas) {
+      const { x, y, cell } = atlas.spots[i];
+      ctx.drawImage(atlas.canvas, x, y, cell, cell, b.x - BALL, b.y - BALL, BALL * 2, BALL * 2);
+      continue;
+    }
     ctx.save(); ctx.translate(b.x, b.y); ctx.rotate(b.rot || 0);
     ctx.drawImage(disc, -c, -c, size, size);
     ctx.restore();
@@ -587,6 +740,19 @@ function loadTrack(id, autoplay) {
 function stopMusic() { cancelClip(); if (controller) controller.pause(); }
 
 /* ---------- 畫面 ---------- */
+// 靜態的小 3D 球圖，每個號碼只畫一次
+const ballPics = new Map();
+function ballPic(n) {
+  const key = colorOf(n) + n;
+  if (!ballPics.has(key)) {
+    const c = document.createElement('canvas');
+    c.width = c.height = 200;
+    c.getContext('2d').drawImage(ball3d(colorOf(n), String(n), -.1, .2, 0), 0, 0, 200, 200);
+    ballPics.set(key, c.toDataURL());
+  }
+  return Object.assign(document.createElement('img'), { src: ballPics.get(key), alt: label(n), className: 'mini' });
+}
+
 function render() {
   const song = current && state.songs[current];
   $('nowNum').textContent = current ? label(current) : '準備開始';
@@ -614,7 +780,7 @@ function render() {
     const li = document.createElement('li'), btn = document.createElement('button');
     const num = document.createElement('b'), name = document.createElement('span');
     const s = state.songs[n];
-    num.textContent = label(n);
+    if (ball3d) num.append(ballPic(n)); else num.textContent = label(n);
     name.textContent = n === current && !revealed ? '？？？' : s ? (s.title || 'Spotify 歌曲') : '—';
     btn.append(num, name); btn.onclick = () => select(n); li.append(btn);
     return li;
@@ -634,7 +800,9 @@ function render() {
       const n = c * perRow + i, cell = document.createElement('button');
       const hit = state.drawn.includes(n);
       cell.className = 'cell' + (hit ? ' hit' : '');
-      cell.textContent = n; cell.disabled = !hit;
+      if (hit && ball3d) { cell.append(ballPic(n)); cell.classList.toggle('latest', n === state.drawn.at(-1)); }
+      else cell.textContent = n;
+      cell.disabled = !hit;
       if (hit && state.songs[n] && !(n === current && !revealed)) cell.title = state.songs[n].title;
       cell.onclick = () => select(n);
       line.append(cell);
@@ -643,10 +811,30 @@ function render() {
   }));
 }
 
+// 開出的大球用 3D 畫，滾進定位後輕輕搖晃
+let bigShown = null, bigSince = 0, bigLooping = false;
+function paintBig(now) {
+  if (!bigShown) { bigLooping = false; return; }
+  const t = Math.max(0, (now - bigSince) / 1000), calm = matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 1;
+  const enter = (1 - Math.min(1, t / .8)) ** 3; // 進場時翻一圈停下
+  const roll = -enter * Math.PI * 2 - .1 + Math.sin(t * .9) * .11 * calm;
+  const yaw = Math.sin(t * .65) * .24 * calm, tilt = Math.sin(t * .5) * .05 * calm;
+  const g = $('bigcanvas').getContext('2d');
+  g.clearRect(0, 0, 720, 720);
+  g.drawImage(ball3d(colorOf(bigShown), bigLabel(bigShown), roll, yaw, tilt), 0, 0, 720, 720);
+  requestAnimationFrame(paintBig);
+}
+
 function showBall(n) {
   const el = $('bigball');
   el.classList.remove('show');
+  bigShown = n && ball3d ? n : null;
+  el.classList.toggle('d3', Boolean(bigShown));
   if (!n) return;
+  if (bigShown) {
+    bigSince = performance.now();
+    if (!bigLooping) { bigLooping = true; requestAnimationFrame(paintBig); }
+  }
   el.style.setProperty('--c', colorOf(n));
   $('bigtext').textContent = bigLabel(n);
   void el.offsetWidth;
@@ -673,11 +861,22 @@ function speak(n) {
 
 /* ---------- 轉球音樂 ---------- */
 // 用瀏覽器直接合成《Jingle Bells》副歌（1857 年的老歌），不需要音檔
-const BEAT = 0.25; // 秒
-const TUNE = [ // [頻率, 拍數]
-  [659.25, 1], [659.25, 1], [659.25, 2], [659.25, 1], [659.25, 1], [659.25, 2],
-  [659.25, 1], [783.99, 1], [523.25, 1.5], [587.33, .5]
-];
+// 內建曲目都是詞曲已公有領域的老歌，用瀏覽器直接合成。notes：[頻率, 拍數]，last：開球時的長音
+const TUNES = {
+  jingle: { name: 'Jingle Bells', last: [659.25, 1046.5], notes: [
+    [659.25, 1], [659.25, 1], [659.25, 2], [659.25, 1], [659.25, 1], [659.25, 2],
+    [659.25, 1], [783.99, 1], [523.25, 1.5], [587.33, .5]] },
+  wish: { name: 'We Wish You a Merry Christmas', last: [587.33, 1174.66], notes: [
+    [587.33, 1], [783.99, 1], [783.99, .5], [880, .5], [783.99, .5], [739.99, .5], [659.25, 1], [659.25, 1],
+    [659.25, 1], [880, 1], [880, .5], [987.77, .5], [880, .5], [783.99, .5], [739.99, 1]] },
+  deck: { name: 'Deck the Halls', last: [523.25, 1046.5], notes: [
+    [783.99, 1.5], [698.46, .5], [659.25, 1], [587.33, 1], [523.25, 1], [587.33, 1], [659.25, 1], [523.25, 1],
+    [587.33, .5], [659.25, .5], [698.46, .5], [587.33, .5], [659.25, 1.5], [587.33, .5], [523.25, 1], [493.88, 1]] },
+  joy: { name: 'Joy to the World', last: [1046.5, 523.25], notes: [
+    [1046.5, 1], [987.77, .75], [880, .25], [783.99, 1.5], [698.46, .5], [659.25, 1], [587.33, 1], [523.25, 1.5],
+    [783.99, .5], [880, 1.5], [880, .5], [987.77, 1.5], [987.77, .5]] }
+};
+const TUNE_SECONDS = 3; // 旋律長度，結尾的長音剛好落在轉球結束時
 let audio = null;
 
 function tone(freq, at, length, volume) {
@@ -697,23 +896,53 @@ function chime(freq, at, length, volume = .16) {
   tone(freq * 3.01, at, length * .3, volume * .12);
 }
 
-// 排好整段旋律，結尾的長音剛好落在開球時；回傳轉球時間（毫秒）
+// 自選音檔：存在這台電腦的瀏覽器裡（IndexedDB），不會上傳到網路
+let ownTrack = null; // { name, buffer }
+function fileStore(mode, run) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('music-bingo-audio', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('files');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const tx = open.result.transaction('files', mode), request = run(tx.objectStore('files'));
+      tx.oncomplete = () => { resolve(request.result); open.result.close(); };
+      tx.onerror = () => reject(tx.error);
+    };
+  });
+}
+const decodeAudio = bytes => new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(2, 1, 44100).decodeAudioData(bytes);
+
+function playTune(key) {
+  let at = audio.currentTime + .08;
+  if (key === 'own' && ownTrack) {
+    const src = audio.createBufferSource(), gain = audio.createGain(), length = TUNE_SECONDS;
+    src.buffer = ownTrack.buffer;
+    gain.gain.setValueAtTime(.8, at); gain.gain.setValueAtTime(.8, at + length - .35); gain.gain.linearRampToValueAtTime(0, at + length); // 結尾淡出
+    src.connect(gain).connect(audio.destination);
+    src.start(at); src.stop(at + length);
+    return at + length;
+  }
+  const tune = TUNES[key] || TUNES.jingle, beat = TUNE_SECONDS / tune.notes.reduce((sum, [, beats]) => sum + beats, 0);
+  for (const [freq, beats] of tune.notes) {
+    chime(freq, at, Math.max(.22, beats * beat * 1.3));
+    at += beats * beat;
+  }
+  chime(tune.last[0], at, 1.1, .2); chime(tune.last[1], at, 1.1, .08);
+  return at;
+}
+
+// 回傳轉球時間（毫秒）
 function spinSound() {
   const Ctx = window.AudioContext || window.webkitAudioContext;
   if (!state.spinMusic || !Ctx) return 1800;
   audio ||= new Ctx();
   audio.resume();
-  let at = audio.currentTime + .08;
-  for (const [freq, beats] of TUNE) {
-    chime(freq, at, Math.max(.22, beats * BEAT * 1.3));
-    at += beats * BEAT;
-  }
-  chime(659.25, at, 1.1, .2); chime(1046.5, at, 1.1, .08);
-  return Math.round((at - audio.currentTime) * 1000);
+  return Math.round((playTune(state.spinTune) - audio.currentTime) * 1000);
 }
 
 /* ---------- 動漫風滾球過場 ---------- */
 const CUT = { roll: 1.7, hold: 1.25, out: .35 }; // 秒
+const rollSeconds = kind => ROLLS[kind].roll || CUT.roll; // 少數滾法比較長
 const clamp = v => Math.max(0, Math.min(1, v));
 const easeOut = v => 1 - (1 - v) ** 3;
 const backOut = v => 1 + 2.7 * (v - 1) ** 3 + 1.7 * (v - 1) ** 2;
@@ -744,12 +973,7 @@ function paintBall(g, x, y, r, color, angle, text, textScale = 1) {
   g.restore();
 }
 
-/* 3D 球：用 WebGL 逐點算球面，不需要外部函式庫或圖片 */
-const ball3d = (() => {
-  const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = 720;
-  const gl = canvas.getContext('webgl');
-  if (!gl) return null; // 不支援時改用平面球
+function makeBallProgram(gl) {
   const shader = (type, src) => {
     const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
     if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s));
@@ -763,11 +987,11 @@ const ball3d = (() => {
     uniform mat3 rot;
     uniform vec3 base;
     uniform sampler2D label;
-    const float CAP = 0.60; // 號碼圓貼片佔球半徑的比例
+    uniform float cap; // 號碼圓貼片佔球半徑的比例
     // 一片貼在球面上的號碼圓：axis 是朝向，right/up 決定文字方向
     void patch(vec3 p, vec3 axis, vec3 right, vec3 up, inout vec3 col) {
       if (dot(p, axis) <= 0.0) return;
-      vec2 q = vec2(dot(p, right), dot(p, up)) / CAP;
+      vec2 q = vec2(dot(p, right), dot(p, up)) / cap;
       float d = length(q);
       if (d < 1.0) col = texture2D(label, q * 0.5 + 0.5).rgb;
       else if (d < 1.1) col = vec3(0.90, 0.72, 0.34);
@@ -793,7 +1017,18 @@ const ball3d = (() => {
       float a = smoothstep(1.0, 0.992, rr);
       gl_FragColor = vec4(min(out3, 1.0) * a, a);
     }`));
+  return prog;
+}
+
+/* 3D 球：用 WebGL 逐點算球面，不需要外部函式庫或圖片 */
+const ball3d = (() => {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 720;
+  const gl = canvas.getContext('webgl');
+  if (!gl) return null; // 不支援時改用平面球
+  const prog = makeBallProgram(gl);
   gl.linkProgram(prog); gl.useProgram(prog);
+  gl.uniform1f(gl.getUniformLocation(prog, 'cap'), .6);
   gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
   const a = gl.getAttribLocation(prog, 'a');
@@ -859,9 +1094,846 @@ function comicText(g, text, x, y, size, angle, scale = 1) {
   g.restore();
 }
 
-function paintCut(g, t, n) {
-  const color = colorOf(n), p = clamp((t - .12) / (CUT.roll - .12)), hit = t - CUT.roll;
-  const open = easeOut(clamp(t / .18)) * (1 - clamp((t - CUT.roll - CUT.hold) / CUT.out) ** 2);
+/* ---------- 多種滾法。每種只負責「滾動中」，最後都停在中央，接同一個揭曉畫面 ---------- */
+const lerp = (a, b, u) => a + (b - a) * u;
+
+function shadow(g, x, y, r, alpha = .44) {
+  g.beginPath(); g.ellipse(x, y, r * .85, r * .16, 0, 0, Math.PI * 2); g.fillStyle = `rgba(0,0,0,${alpha})`; g.fill();
+}
+
+// 固定亂數：同一個 i 每次都一樣，粒子才不會亂閃
+const rnd = i => { const v = Math.sin(i * 127.1) * 43758.5453; return v - Math.floor(v); };
+
+/* B 天降彈跳：從天上掉下來彈三次，一次比一次靠近鏡頭 */
+const HOPS = [ // [到達時間, x, y, 半徑, 彈起高度]
+  [0, 360, -260, 90, 0], [.3, 330, 640, 105, 0], [.6, 680, 700, 170, 330], [.83, 390, 700, 235, 250], [1, 500, 590, 300, 130]
+];
+const LANDINGS = HOPS.slice(1, 4);
+function hopAt(p) {
+  const i = Math.max(1, HOPS.findIndex(h => h[0] >= p)), a = HOPS[i - 1], b = HOPS[i];
+  const u = clamp((p - a[0]) / (b[0] - a[0]));
+  const y = i === 1 ? lerp(a[2], b[2], u * u) : lerp(a[2], b[2], u) - 4 * b[4] * u * (1 - u);
+  return { x: lerp(a[1], b[1], u), y, r: lerp(a[3], b[3], u) };
+}
+
+function rollDrop(g, p, t, frame, color) {
+  // 舞台地板
+  g.strokeStyle = '#f3da9455'; g.lineWidth = 4;
+  for (let i = -6; i <= 6; i++) { g.beginPath(); g.moveTo(500 + i * 40, 620); g.lineTo(500 + i * 230, 1080); g.stroke(); }
+  for (const y of [620, 690, 790, 940]) { g.beginPath(); g.moveTo(0, y); g.lineTo(1000, y); g.stroke(); }
+  const b = hopAt(p);
+  let squash = 0;
+  LANDINGS.forEach(([at, x, y, r], k) => {
+    const since = (p - at) / .22;
+    if (Math.abs(p - at) < .045) squash = 1 - Math.abs(p - at) / .045;
+    if (since < 0 || since > 1) return;
+    g.strokeStyle = `rgba(255,236,180,${1 - since})`; g.lineWidth = 14 * (1 - since);
+    g.beginPath(); g.ellipse(x, y + r * .92, r * (1 + since * 1.8), r * (.22 + since * .35), 0, 0, Math.PI * 2); g.stroke();
+    for (let i = 0; i < 18; i++) { // 金粉
+      const a = Math.PI + rnd(i + k * 20) * Math.PI, d = (60 + rnd(i * 3 + k) * 230) * since;
+      g.fillStyle = `rgba(255,214,120,${1 - since})`;
+      g.beginPath(); g.arc(x + Math.cos(a) * (r + d), y + r * .9 + Math.sin(a) * d * .7 + since * since * 90, 5 + rnd(i) * 9, 0, Math.PI * 2); g.fill();
+    }
+    comicText(g, '咚！', [250, 770, 240][k], [300, 330, 230][k], 80 + k * 18, [-.2, .18, -.14][k], backOut(clamp(since * 3)));
+  });
+  const floorY = lerp(720, 880, p);
+  shadow(g, b.x, floorY, b.r * clamp(1 - (floorY - b.y - b.r) / 700), .4);
+  g.save();
+  g.translate(b.x, b.y + b.r); g.scale(1 + squash * .16, 1 - squash * .2); g.translate(-b.x, -(b.y + b.r)); // 落地壓扁
+  const left = (1 - p) ** 1.5;
+  paintBall3d(g, b.x, b.y, b.r, color, '?', -left * Math.PI * 4, Math.sin(p * 9) * .7 * (1 - p), left * 1.2);
+  g.restore();
+}
+
+/* C 急速煞車：橫向衝過頭，緊急煞住再滾回中央 */
+function sideAt(p) {
+  if (p < .46) { const u = p / .46; return { x: lerp(-330, 660, 1 - (1 - u) ** 1.5), lean: .1 * u, skid: 0, back: 0 }; }
+  if (p < .64) { const u = (p - .46) / .18; return { x: lerp(660, 715, easeOut(u)), lean: lerp(.1, -.3, easeOut(u)), skid: u, back: 0 }; }
+  const u = (p - .64) / .36;
+  return { x: lerp(715, 500, u * u * (3 - 2 * u)), lean: -.3 * Math.cos(u * Math.PI * 2.5) * (1 - u), skid: 0, back: u };
+}
+
+function rollBrake(g, p, t, frame, color) {
+  const b = sideAt(p), r = lerp(205, 300, clamp(p) ** 2), ground = 890;
+  const cy = lerp(ground - r, 590, clamp((p - .64) / .36));
+  g.fillStyle = '#d9b35c30'; g.fillRect(0, ground, 1000, 200);
+  g.fillStyle = '#f3da94'; g.fillRect(0, ground - 4, 1000, 8);
+  if (p < .46) { // 橫向速度線
+    for (let i = 0; i < 26; i++) {
+      const yy = 130 + rnd(i) * 800, len = 160 + rnd(i + 40) * 380, x = ((rnd(i + 9) * 1600 - t * 2600) % 1600 + 1600) % 1600 - 300;
+      g.fillStyle = `rgba(255,255,255,${.2 + rnd(i + 3) * .45})`; g.fillRect(x, yy, len, 3 + rnd(i + 5) * 8);
+    }
+    comicText(g, '咻～！', 700, 220, 105, -.12);
+  }
+  if (p >= .46) { // 煞車痕
+    g.strokeStyle = '#00000088'; g.lineWidth = 12;
+    for (const dy of [4, 30]) { g.beginPath(); g.moveTo(440, ground + dy); g.lineTo(lerp(480, 760, clamp((p - .46) / .18)), ground + dy); g.stroke(); }
+  }
+  shadow(g, b.x, ground + 8, r);
+  g.save(); g.translate(b.x, cy + r); g.transform(1, 0, b.lean, 1, 0, 0); g.translate(-b.x, -(cy + r)); // 身體前傾、後仰
+  paintBall3d(g, b.x, cy, r, color, '?', 0, (b.x - 500) / r * 2.6 * (p < .64 ? 1 : 1 - b.back), p < .46 ? -(b.x - 500) / 900 : 0);
+  g.restore();
+  if (b.skid) {
+    for (let i = 0; i < 12; i++) { // 煙塵
+      const u = (b.skid * 1.6 + rnd(i)) % 1;
+      g.fillStyle = `rgba(235,240,255,${.7 * (1 - u)})`;
+      g.beginPath(); g.arc(b.x + r * .55 + u * 190 * (.4 + rnd(i + 7)), ground - 15 - u * 130 * rnd(i + 11), 14 + u * 48, 0, Math.PI * 2); g.fill();
+    }
+    for (let i = 0; i < 14; i++) { // 火花
+      const a = -rnd(i + 30) * 1.2, d = 40 + ((b.skid * 2 + rnd(i)) % 1) * 210;
+      g.strokeStyle = '#ffd86b'; g.lineWidth = 6;
+      g.beginPath(); g.moveTo(b.x + r * .4 + Math.cos(a) * d, ground + Math.sin(a) * d); g.lineTo(b.x + r * .4 + Math.cos(a) * (d + 42), ground + Math.sin(a) * (d + 42)); g.stroke();
+    }
+    comicText(g, '吱——！', 330, 240 + Math.sin(t * 70) * 7, 125, -.14, backOut(clamp(b.skid * 3)));
+  } else if (b.back > .15) comicText(g, '嘿嘿…', 250, 240, 76, -.16);
+}
+
+/* D 聖誕雪坡：雪球越滾越大，最後雪殼炸開露出彩色球 */
+function snowAt(p) {
+  const e = p * p * (1.6 - .6 * p);
+  return { x: lerp(900, 500, e), y: lerp(250, 590, e) - Math.abs(Math.sin(p * Math.PI * 5)) * 34 * (1 - p), r: lerp(52, 305, e) };
+}
+
+function paintSnowball(g, x, y, r, spin, crack) {
+  const body = g.createRadialGradient(x - r * .35, y - r * .4, r * .1, x, y, r);
+  body.addColorStop(0, '#ffffff'); body.addColorStop(.6, '#e3eefc'); body.addColorStop(1, '#8da6cf');
+  g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fillStyle = body; g.fill();
+  g.lineWidth = Math.max(3, r * .028); g.strokeStyle = '#223a66'; g.stroke();
+  g.save(); g.clip();
+  for (let i = 0; i < 46; i++) { // 雪塊貼在球面上跟著滾，才看得出在轉
+    const lat = Math.asin(rnd(i) * 2 - 1), lon = rnd(i + 60) * Math.PI * 2;
+    let px = Math.cos(lat) * Math.sin(lon), py = Math.sin(lat), pz = Math.cos(lat) * Math.cos(lon);
+    [py, pz] = [py * Math.cos(spin) - pz * Math.sin(spin), py * Math.sin(spin) + pz * Math.cos(spin)];
+    [px, py] = [px * .87 - py * .5, px * .5 + py * .87];
+    if (pz < .05) continue;
+    g.fillStyle = rnd(i + 8) > .5 ? '#ffffffd0' : '#9fb7dc80';
+    g.beginPath(); g.ellipse(x + px * r, y + py * r, r * (.05 + rnd(i + 2) * .09) * pz, r * (.05 + rnd(i + 2) * .07), Math.atan2(py, px), 0, Math.PI * 2); g.fill();
+  }
+  g.restore();
+  if (crack > 0) { // 裂縫透出金光
+    g.save(); g.shadowColor = '#ffcf55'; g.shadowBlur = 30; g.strokeStyle = '#ffdd7a'; g.lineCap = 'round';
+    for (let i = 0; i < 7; i++) {
+      let a = i * .9 + .3, px = x, py = y;
+      g.lineWidth = 5 + crack * 9; g.beginPath(); g.moveTo(px, py);
+      for (let k = 1; k <= 4; k++) { const d = r * .24 * k * crack; a += (rnd(i * 5 + k) - .5) * .8; px = x + Math.cos(a) * d; py = y + Math.sin(a) * d; g.lineTo(px, py); }
+      g.stroke();
+    }
+    g.restore();
+  }
+}
+
+function snowfall(g, t, count) {
+  g.fillStyle = '#ffffffcc';
+  for (let i = 0; i < count; i++) { g.beginPath(); g.arc((rnd(i) * 1100 + Math.sin(t * 2 + i) * 22) % 1000, (rnd(i + 200) * 1080 + t * (90 + rnd(i + 4) * 150)) % 1080, 3 + rnd(i + 6) * 6, 0, Math.PI * 2); g.fill(); }
+}
+
+function rollSnow(g, p, t, frame, color) {
+  for (const [x, y, s] of [[110, 520, 1], [235, 470, .7], [905, 780, 1.15]]) { // 聖誕樹剪影
+    g.fillStyle = '#123f35';
+    for (let k = 0; k < 3; k++) { g.beginPath(); g.moveTo(x, y - (150 - k * 55) * s); g.lineTo(x + (55 + k * 22) * s, y - (50 - k * 55) * s); g.lineTo(x - (55 + k * 22) * s, y - (50 - k * 55) * s); g.fill(); }
+  }
+  g.beginPath(); g.moveTo(1000, 270); g.quadraticCurveTo(620, 720, 0, 900); g.lineTo(0, 1080); g.lineTo(1000, 1080); g.closePath();
+  const slope = g.createLinearGradient(0, 400, 0, 1080); slope.addColorStop(0, '#f4f9ff'); slope.addColorStop(1, '#9db4da');
+  g.fillStyle = slope; g.fill();
+  const b = snowAt(p);
+  for (let i = 1; i <= 16; i++) { // 滾過的雪痕與噴雪
+    const o = snowAt(clamp(p - i * .035));
+    g.fillStyle = '#b9ccea99'; g.beginPath(); g.ellipse(o.x, o.y + o.r * .92, o.r * .42, o.r * .13, -.35, 0, Math.PI * 2); g.fill();
+  }
+  paintSnowball(g, b.x, b.y, b.r, -((1 - p) ** 2) * Math.PI * 7, clamp((p - .84) / .16));
+  for (let i = 0; i < 22; i++) {
+    const u = (p * 6 + rnd(i)) % 1;
+    g.fillStyle = `rgba(255,255,255,${1 - u})`;
+    g.beginPath(); g.arc(b.x + b.r * (.2 + u * 1.3 * rnd(i + 13)), b.y + b.r * .85 - u * b.r * .9 * rnd(i + 17), (6 + rnd(i + 3) * 14) * (1 - u * .5), 0, Math.PI * 2); g.fill();
+  }
+  snowfall(g, t, 60);
+  if (p > .06) comicText(g, p < .84 ? '沙沙沙…' : '喀啦…！', 250 + Math.sin(frame) * 12, 210, 84, -.18);
+}
+
+// 雪殼碎片：揭曉時往四周飛散
+function snowBurst(g, hit) {
+  const u = hit / .75;
+  if (u >= 1) return;
+  for (let i = 0; i < 34; i++) {
+    const a = i / 34 * Math.PI * 2 + rnd(i) * .3, d = 150 + easeOut(u) * (330 + rnd(i + 5) * 330), size = (26 + rnd(i + 9) * 62) * (1 - u * .6);
+    g.save(); g.translate(500 + Math.cos(a) * d, 590 + Math.sin(a) * d + u * u * 190); g.rotate(a + hit * 8 * (rnd(i + 2) - .5));
+    g.globalAlpha = 1 - u * u;
+    g.beginPath(); g.moveTo(-size * .6, -size * .35); g.lineTo(size * .5, -size * .5); g.lineTo(size * .65, size * .3); g.lineTo(-size * .2, size * .55); g.closePath();
+    g.fillStyle = '#f2f8ff'; g.fill(); g.lineWidth = 4; g.strokeStyle = '#7d9ac8'; g.stroke();
+    g.restore();
+  }
+}
+
+function rollRush(g, p, t, frame, color) {
+  // 金色滑道
+  g.beginPath(); g.moveTo(455, 330); g.lineTo(545, 330); g.lineTo(1060, 1080); g.lineTo(-60, 1080); g.closePath();
+  g.fillStyle = '#d9b35c38'; g.fill(); g.lineWidth = 7; g.strokeStyle = '#f3da94'; g.stroke();
+  const b = ballAt(p);
+  shadow(g, b.x, b.floor + b.r * .96, b.r);
+  for (let i = 3; i > 0; i--) { // 殘影
+    const o = ballAt(clamp(p - i * .045));
+    g.globalAlpha = .13 * (4 - i) * (1 - p);
+    g.beginPath(); g.arc(o.x, o.y, o.r, 0, Math.PI * 2); g.fillStyle = color; g.fill();
+  }
+  g.globalAlpha = 1;
+  // 朝鏡頭翻滾 3 圈，左右彈跳時跟著傾斜，停下時剛好正面朝前
+  const left = (1 - p) ** 2;
+  paintBall3d(g, b.x, b.y, b.r, color, '?', -left * Math.PI * 6, Math.sin(p * Math.PI * 4) * .55 * (1 - p), -(b.x - 500) / 330 * .8);
+  if (p > .08) comicText(g, '咕嚕咕嚕…', 270 + Math.sin(frame) * 14, 190 + Math.cos(frame * 2) * 10, 76, -.18);
+}
+
+/* 14 禮物盒開箱：盒子越晃越大力，蓋子彈開，球跳出來 */
+function giftBox(g, x, y, wobble, lidUp, glow) {
+  g.save(); g.translate(x, y + 290); g.rotate(wobble); g.translate(0, -290);
+  if (glow > 0) { // 盒口透出金光
+    const beam = g.createLinearGradient(0, 40, 0, -420);
+    beam.addColorStop(0, `rgba(255,224,130,${glow * .85})`); beam.addColorStop(1, 'rgba(255,224,130,0)');
+    g.fillStyle = beam; g.beginPath(); g.moveTo(-200, 45); g.lineTo(200, 45); g.lineTo(390, -430); g.lineTo(-390, -430); g.fill();
+  }
+  g.lineWidth = 8; g.strokeStyle = '#06122e';
+  const body = g.createLinearGradient(-220, 0, 220, 0); body.addColorStop(0, '#6d1024'); body.addColorStop(.45, '#b4233e'); body.addColorStop(1, '#5a0c1d');
+  g.fillStyle = body; g.beginPath(); g.rect(-210, 50, 420, 240); g.fill(); g.stroke();
+  g.fillStyle = '#e8c466'; g.fillRect(-42, 50, 84, 240);
+  g.save(); g.translate(lidUp * 330, -lidUp * 620); g.rotate(lidUp * 3.4); // 盒蓋
+  g.fillStyle = '#c22c48'; g.beginPath(); g.rect(-240, -22, 480, 84); g.fill(); g.stroke();
+  g.fillStyle = '#f3da94'; g.fillRect(-46, -22, 92, 84);
+  for (const side of [-1, 1]) { g.beginPath(); g.ellipse(side * 78, -72, 92, 44, side * .45, 0, Math.PI * 2); g.fill(); g.stroke(); }
+  g.beginPath(); g.arc(0, -48, 38, 0, Math.PI * 2); g.fill(); g.stroke();
+  g.restore();
+  g.restore();
+}
+
+function rollGift(g, p, t, frame, color) {
+  const shaking = clamp(p / .55), open = clamp((p - .55) / .16), u = clamp((p - .6) / .4);
+  g.fillStyle = '#d9b35c26'; g.fillRect(0, 905, 1000, 175);
+  shadow(g, 500, 915, 290, .5);
+  const wobble = p < .55 ? Math.sin(t * (24 + shaking * 36)) * .02 * (1 + shaking * 6) : 0;
+  const hop = p < .55 ? Math.abs(Math.sin(t * 17)) * shaking * shaking * 46 : 0;
+  giftBox(g, 500, 620 - hop + u * u * 330, wobble, easeOut(open), p < .55 ? shaking * .45 : 1 - u * .7);
+  if (u > 0) {
+    const y = lerp(720, 590, u) - Math.sin(Math.PI * u) * 400;
+    for (let i = 0; i < 40; i++) { // 彩紙
+      const a = -Math.PI / 2 + (rnd(i) - .5) * 2.6, d = easeOut(u) * (240 + rnd(i + 3) * 480);
+      g.save(); g.translate(500 + Math.cos(a) * d, 660 + Math.sin(a) * d + u * u * 330); g.rotate(t * 9 * (rnd(i + 8) - .5) + i);
+      g.fillStyle = ['#f3da94', '#ffffff', '#e0526b', '#58b98a'][i % 4]; g.fillRect(-11, -5, 22, 10); g.restore();
+    }
+    paintBall3d(g, 500, y, lerp(110, 300, u), color, '?', -((1 - u) ** 2) * Math.PI * 4, 0, (1 - u) * .8);
+  }
+  if (p < .55) comicText(g, '喀噠喀噠…', 285 + Math.sin(t * 50) * 8 * shaking, 230, 84, -.16);
+  else if (p < .85) comicText(g, '啵！', 230, 260, 150, -.2, backOut(clamp((p - .55) / .12)));
+}
+
+/* 15 聖誕雪橇：雪橇飛過夜空，把球投下來 */
+function sleigh(g, x, y, t) {
+  g.save(); g.translate(x, y); g.rotate(.06 * Math.sin(t * 7));
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  g.strokeStyle = '#f3da94'; g.lineWidth = 4; g.beginPath(); g.moveTo(-250, 8); g.quadraticCurveTo(-130, 36, -20, 4); g.stroke(); // 韁繩
+  for (const [dx, phase] of [[-300, 0], [-175, 1.6]]) { // 麋鹿
+    g.fillStyle = '#8a5a34'; g.strokeStyle = '#8a5a34'; g.lineWidth = 11;
+    for (const [lx, o] of [[-24, 0], [-8, 2], [22, 3.1], [36, 5]]) { g.beginPath(); g.moveTo(dx + lx, 18); g.lineTo(dx + lx + Math.sin(t * 16 + o + phase) * 22, 66); g.stroke(); }
+    g.beginPath(); g.ellipse(dx, 12, 52, 25, 0, 0, Math.PI * 2); g.fill();
+    g.lineWidth = 18; g.beginPath(); g.moveTo(dx - 34, 4); g.lineTo(dx - 58, -30); g.stroke();
+    g.beginPath(); g.ellipse(dx - 68, -36, 24, 16, .3, 0, Math.PI * 2); g.fill();
+    g.strokeStyle = '#f3da94'; g.lineWidth = 6; g.beginPath(); g.moveTo(dx - 58, -48); g.lineTo(dx - 48, -92); g.moveTo(dx - 52, -70); g.lineTo(dx - 28, -80); g.moveTo(dx - 68, -48); g.lineTo(dx - 76, -88); g.moveTo(dx - 73, -70); g.lineTo(dx - 94, -80); g.stroke();
+    g.fillStyle = '#e0364c'; g.beginPath(); g.arc(dx - 91, -33, 8, 0, Math.PI * 2); g.fill();
+  }
+  g.fillStyle = '#3d6b4f'; g.beginPath(); g.ellipse(98, -34, 46, 52, .2, 0, Math.PI * 2); g.fill(); // 禮物袋
+  g.fillStyle = '#c0273f'; g.beginPath(); g.ellipse(36, -34, 34, 42, 0, 0, Math.PI * 2); g.fill();
+  g.fillStyle = '#ffe3c4'; g.beginPath(); g.arc(30, -86, 22, 0, Math.PI * 2); g.fill();
+  g.fillStyle = '#fff'; g.beginPath(); g.ellipse(24, -70, 20, 17, 0, 0, Math.PI * 2); g.fill();
+  g.fillStyle = '#c0273f'; g.beginPath(); g.moveTo(8, -98); g.quadraticCurveTo(46, -148, 78, -102); g.lineTo(52, -100); g.fill();
+  g.fillStyle = '#fff'; g.beginPath(); g.arc(79, -101, 10, 0, Math.PI * 2); g.fill(); g.fillRect(8, -108, 46, 11);
+  g.fillStyle = '#a81d36'; g.strokeStyle = '#06122e'; g.lineWidth = 6;
+  g.beginPath(); g.moveTo(-38, -18); g.quadraticCurveTo(-20, 52, 60, 40); g.lineTo(128, 36); g.quadraticCurveTo(168, 8, 150, -52); g.quadraticCurveTo(120, -6, 62, -8); g.closePath(); g.fill(); g.stroke();
+  g.strokeStyle = '#f3da94'; g.lineWidth = 10; g.beginPath(); g.moveTo(-62, 34); g.quadraticCurveTo(-60, 70, -10, 70); g.lineTo(150, 68); g.quadraticCurveTo(188, 62, 186, 36); g.stroke();
+  g.restore();
+}
+
+function rollSleigh(g, p, t, frame, color) {
+  g.fillStyle = '#fff2c4'; g.beginPath(); g.arc(790, 260, 105, 0, Math.PI * 2); g.fill();
+  for (let i = 0; i < 60; i++) { g.fillStyle = `rgba(255,255,255,${.35 + .6 * Math.abs(Math.sin(t * 3 + i))})`; g.beginPath(); g.arc(rnd(i) * 1000, rnd(i + 70) * 760, 2 + rnd(i + 2) * 3, 0, Math.PI * 2); g.fill(); }
+  for (const [x, w, top] of [[0, 260, 900], [230, 220, 955], [610, 200, 940], [790, 230, 885]]) { // 屋頂
+    g.fillStyle = '#0a1430'; g.beginPath(); g.moveTo(x, 1080); g.lineTo(x, top); g.lineTo(x + w / 2, top - 105); g.lineTo(x + w, top); g.lineTo(x + w, 1080); g.fill();
+    g.strokeStyle = '#eef5ff'; g.lineWidth = 15; g.beginPath(); g.moveTo(x, top); g.lineTo(x + w / 2, top - 105); g.lineTo(x + w, top); g.stroke();
+    g.fillStyle = '#f6c75f'; g.fillRect(x + w / 2 - 22, top + 20, 44, 52);
+  }
+  const sx = lerp(1240, -330, clamp(p / .78)), sy = 330 - Math.sin(clamp(p / .78) * Math.PI) * 90;
+  sleigh(g, sx, sy, t);
+  if (p >= .34) {
+    const u = clamp((p - .34) / .66), e = u * u;
+    const bounce = u > .8 ? -Math.sin((u - .8) / .2 * Math.PI) * 55 : 0;
+    const at = v => [lerp(590, 500, easeOut(v)), lerp(290, 590, v * v)];
+    for (let i = 1; i < 22; i++) { // 金色尾巴
+      const [x, y] = at(clamp(u - i * .028));
+      g.fillStyle = `rgba(255,218,125,${(1 - i / 22) * (1 - e)})`; g.beginPath(); g.arc(x + (rnd(i) - .5) * 50, y + (rnd(i + 5) - .5) * 50, 14 * (1 - i / 28), 0, Math.PI * 2); g.fill();
+    }
+    const [x, y] = at(u);
+    paintBall3d(g, x, y + bounce, lerp(34, 300, e), color, '?', ((1 - u) ** 2) * Math.PI * 5, (1 - u) * 1.1, -(1 - u) * .7);
+  }
+  snowfall(g, t, 36);
+  if (p < .4) comicText(g, '叮鈴叮鈴～', 330, 560, 90, -.12);
+  else if (p < .9) comicText(g, '接住喔！', 250, 270, 96, -.18, backOut(clamp((p - .4) / .12)));
+}
+
+/* 18 黑膠唱片：球跟著唱片轉，越轉越快，最後甩到鏡頭前 */
+function record(g, angle) {
+  g.save(); g.translate(500, 775); g.scale(1, .42);
+  g.fillStyle = '#00000066'; g.beginPath(); g.arc(0, 70, 455, 0, Math.PI * 2); g.fill();
+  g.fillStyle = '#0b0b12'; g.beginPath(); g.arc(0, 0, 445, 0, Math.PI * 2); g.fill();
+  g.lineWidth = 10; g.strokeStyle = '#d9b35c'; g.stroke();
+  g.lineWidth = 3;
+  for (let r = 175; r < 425; r += 22) { g.strokeStyle = '#ffffff1c'; g.beginPath(); g.arc(0, 0, r, 0, Math.PI * 2); g.stroke(); }
+  g.rotate(angle);
+  for (const turn of [0, Math.PI]) { g.lineWidth = 120; g.strokeStyle = '#ffffff17'; g.beginPath(); g.arc(0, 0, 300, turn, turn + .55); g.stroke(); }
+  g.fillStyle = '#9b1c35'; g.beginPath(); g.arc(0, 0, 150, 0, Math.PI * 2); g.fill();
+  g.fillStyle = '#f3da94'; g.font = '700 46px "Cormorant Garamond", Georgia, serif'; g.textAlign = 'center'; g.fillText('Christmas', 0, -52); g.fillText('Music Bingo', 0, 82);
+  g.beginPath(); g.arc(0, 0, 15, 0, Math.PI * 2); g.fill();
+  g.restore();
+}
+
+function discAt(p) {
+  const v = Math.min(p, .76) / .76, a = Math.PI * .5 - (1 - v ** 1.7) * Math.PI * 4; // 放開時剛好轉到最前面
+  const depth = (Math.sin(a) + 1) / 2, r = 70 + depth * 55 + v * 20;
+  return { x: 500 + Math.cos(a) * 310, y: 775 + Math.sin(a) * 130 - r * .8, r, a };
+}
+
+function rollVinyl(g, p, t, frame, color) {
+  record(g, t * (3 + p * 11));
+  g.strokeStyle = '#cfd6e6'; g.lineWidth = 16; g.lineCap = 'round'; g.beginPath(); g.moveTo(935, 470); g.lineTo(900, 640); g.lineTo(790, 735); g.stroke(); // 唱臂
+  g.fillStyle = '#d9b35c'; g.beginPath(); g.arc(935, 470, 38, 0, Math.PI * 2); g.fill();
+  for (let i = 0; i < 10; i++) { // 飛出的音符
+    const u = (t * .7 + rnd(i)) % 1;
+    g.fillStyle = `rgba(243,218,148,${1 - u})`; g.font = `700 ${46 + rnd(i + 4) * 40}px Georgia, serif`; g.textAlign = 'center';
+    g.fillText(i % 2 ? '♪' : '♫', 110 + rnd(i + 9) * 780 + Math.sin(t * 4 + i) * 30, 690 - u * 520);
+  }
+  const b = discAt(p), fly = clamp((p - .76) / .24), e = fly * fly * (3 - 2 * fly);
+  const x = lerp(b.x, 500, e), y = lerp(b.y, 590, e) - Math.sin(Math.PI * fly) * 150, r = lerp(b.r, 300, e);
+  if (!fly) shadow(g, b.x, b.y + b.r * .9, b.r, .55);
+  else for (let i = 3; i > 0; i--) { g.globalAlpha = .12 * (4 - i) * (1 - fly); g.fillStyle = color; g.beginPath(); g.arc(lerp(x, b.x, i * .16), lerp(y, b.y, i * .16), r * (1 - i * .14), 0, Math.PI * 2); g.fill(); }
+  g.globalAlpha = 1;
+  const left = (1 - clamp(p)) ** 1.6;
+  paintBall3d(g, x, y, r, color, '?', -left * Math.PI * 6, left * Math.PI * 4, 0);
+  if (p < .76) comicText(g, p < .4 ? '轉呀轉～' : '越轉越快！', 300 + Math.sin(frame) * 10, 240, 88, -.14);
+  else comicText(g, '咻！', 790, 270, 130, .18, backOut(clamp((p - .76) / .1)));
+}
+
+/* 20 香檳開瓶：瓶塞彈開，球隨著金色氣泡衝出來 */
+function bottle(g, x, y, tilt) {
+  g.save(); g.translate(x, y + 420); g.rotate(tilt); g.translate(0, -420);
+  const glass = g.createLinearGradient(-130, 0, 130, 0); glass.addColorStop(0, '#06291d'); glass.addColorStop(.35, '#1f6b4a'); glass.addColorStop(1, '#041b13');
+  g.fillStyle = glass; g.strokeStyle = '#06122e'; g.lineWidth = 8;
+  g.beginPath(); g.moveTo(-42, 0); g.lineTo(42, 0); g.lineTo(46, 130); g.bezierCurveTo(60, 200, 130, 210, 130, 300); g.lineTo(130, 520); g.lineTo(-130, 520); g.lineTo(-130, 300); g.bezierCurveTo(-130, 210, -60, 200, -46, 130); g.closePath(); g.fill(); g.stroke();
+  g.fillStyle = '#e8c466'; g.fillRect(-46, 0, 92, 108); g.strokeRect(-46, 0, 92, 108);
+  g.fillStyle = '#fbf3dd'; g.fillRect(-100, 320, 200, 130);
+  g.fillStyle = '#9b7a2c'; g.font = '700 60px "Cormorant Garamond", Georgia, serif'; g.textAlign = 'center'; g.fillText('Cheers', 0, 405);
+  g.fillStyle = '#ffffff30'; g.fillRect(-100, 205, 24, 105);
+  g.restore();
+}
+
+function bubbles(g, cx, cy, spread, amount, t) {
+  for (let i = 0; i < amount; i++) {
+    const u = (t * 1.5 + rnd(i)) % 1, a = -Math.PI / 2 + (rnd(i + 31) - .5) * spread, d = u * (180 + rnd(i + 7) * 520), size = 6 + rnd(i + 3) * 20;
+    const x = cx + Math.cos(a) * d, y = cy + Math.sin(a) * d + u * u * 190;
+    g.fillStyle = `rgba(255,225,140,${.45 * (1 - u)})`; g.strokeStyle = `rgba(255,248,215,${1 - u})`; g.lineWidth = 3;
+    g.beginPath(); g.arc(x, y, size, 0, Math.PI * 2); g.fill(); g.stroke();
+  }
+}
+
+function rollChampagne(g, p, t, frame, color) {
+  const build = clamp(p / .46), u = clamp((p - .48) / .52), pop = clamp((p - .46) / .2);
+  const shake = p < .46 ? Math.sin(t * 55) * .012 * (1 + build * 4) : 0;
+  const by = 545 + u * u * 620;
+  bottle(g, 500, by, shake);
+  if (p < .46) {
+    for (let i = 0; i < 16; i++) { const v = (t * (1 + build * 2) + rnd(i)) % 1; g.strokeStyle = '#fff3c4aa'; g.lineWidth = 3; g.beginPath(); g.arc(500 + (rnd(i + 2) - .5) * 70, by + 300 - v * 290, 4 + rnd(i + 5) * 9, 0, Math.PI * 2); g.stroke(); }
+    g.fillStyle = '#c9a04f'; g.strokeStyle = '#06122e'; g.lineWidth = 6; g.beginPath(); g.rect(500 - 34, by - 52 - build * 20, 68, 58); g.fill(); g.stroke(); // 快彈出的瓶塞
+  } else {
+    g.save(); g.translate(500 - pop * 380, 480 - pop * 520); g.rotate(-pop * 9); g.fillStyle = '#c9a04f'; g.strokeStyle = '#06122e'; g.lineWidth = 6; g.beginPath(); g.rect(-34, -30, 68, 60); g.fill(); g.stroke(); g.restore();
+    bubbles(g, 500, Math.min(by, 900), 1.7 - u * .5, Math.round(80 * (1 - u * .55)), t);
+  }
+  if (u > 0) {
+    const y = lerp(520, 590, u) - Math.sin(Math.PI * u) * 330;
+    paintBall3d(g, 500, y, lerp(55, 300, u ** 1.3), color, '?', ((1 - u) ** 2) * Math.PI * 4, Math.sin(u * 7) * .6 * (1 - u), (1 - u) * .5);
+  }
+  if (p < .46) comicText(g, '嘶嘶嘶…', 240 + Math.sin(t * 60) * 7 * build, 260, 88, -.18);
+  else if (p < .86) comicText(g, '啵——！', 745, 250, 120, .18, backOut(clamp(pop * 1.6)));
+}
+
+/* 9 鋼琴跳鍵：每踩一個琴鍵就發出一個音 */
+const KEY_HOPS = [ // [到達時間, 第幾個白鍵, 唱名, 頻率]
+  [.14, 0, 'Do', 523.25], [.28, 2, 'Mi', 659.25], [.42, 4, 'Sol', 783.99], [.56, 6, 'Si', 987.77], [.7, 3, 'Fa', 698.46]
+];
+const keyX = i => 108 + i * 131;
+
+function piano(g, p) {
+  g.fillStyle = '#06122e'; g.fillRect(20, 790, 960, 290);
+  g.fillStyle = '#d9b35c'; g.fillRect(20, 790, 960, 16);
+  for (let i = 0; i < 7; i++) {
+    const hit = KEY_HOPS.find(h => h[1] === i && p >= h[0]), fresh = hit && p - hit[0] < .12;
+    const x = keyX(i) - 62, dy = fresh ? 22 : 0;
+    const key = g.createLinearGradient(0, 815, 0, 1040);
+    key.addColorStop(0, fresh ? '#fff2bd' : '#dfe3ee'); key.addColorStop(1, fresh ? '#e8b43f' : '#ffffff');
+    g.fillStyle = key; g.fillRect(x, 815 + dy, 124, 230); g.lineWidth = 5; g.strokeStyle = '#06122e'; g.strokeRect(x, 815 + dy, 124, 230);
+  }
+  g.fillStyle = '#0b0b14';
+  for (const i of [0, 1, 3, 4, 5]) g.fillRect(keyX(i) + 34, 812, 64, 130);
+}
+
+function pianoAt(p) {
+  const stops = [[0, -150, 380, 70], ...KEY_HOPS.map(([at, i], k) => [at, keyX(i), 0, 78 + k * 14]), [1, 500, 590, 300]];
+  stops.forEach(st => { if (!st[2]) st[2] = 820 - st[3]; });
+  const i = Math.max(1, stops.findIndex(st => st[0] >= p)), a = stops[i - 1], b = stops[i], u = clamp((p - a[0]) / (b[0] - a[0]));
+  const height = i === stops.length - 1 ? 330 : 250;
+  return { x: lerp(a[1], b[1], u), y: lerp(a[2], b[2], u) - 4 * height * u * (1 - u), r: lerp(a[3], b[3], u * u) };
+}
+
+function rollPiano(g, p, t, frame, color) {
+  for (let i = 0; i < 5; i++) { // 五線譜
+    g.strokeStyle = '#f3da9440'; g.lineWidth = 4; g.beginPath();
+    for (let x = 0; x <= 1000; x += 25) { const y = 330 + i * 42 + Math.sin(x / 150 + t * 3) * 26; x ? g.lineTo(x, y) : g.moveTo(x, y); }
+    g.stroke();
+  }
+  piano(g, p);
+  const b = pianoAt(p);
+  shadow(g, b.x, lerp(822, 905, clamp((p - .7) / .3)), b.r * .8, .35);
+  const left = (1 - p) ** 1.5;
+  paintBall3d(g, b.x, b.y, b.r, color, '?', -left * Math.PI * 4, (b.x - 500) / 330 * left * 2.4, 0);
+  KEY_HOPS.forEach(([at, i, word], k) => {
+    const since = (p - at) / .2;
+    if (since < 0 || since > 1) return;
+    g.globalAlpha = 1 - since * since;
+    comicText(g, `${word}♪`, keyX(i) * .8 + 100, 620 - since * 260 - k * 12, 78, (k % 2 ? .16 : -.16), backOut(clamp(since * 3)));
+    g.globalAlpha = 1;
+  });
+  if (p > .76) comicText(g, '鏘——！', 320, 240, 110, -.18, backOut(clamp((p - .76) / .12)));
+}
+
+/* 11 假動作：慢慢滾近、停住、倒退，然後突然撲到鏡頭前 */
+function feintAt(p) {
+  if (p < .4) { const u = easeOut(p / .4); return { r: lerp(45, 175, u), y: lerp(360, 640, u), step: 1 }; }
+  if (p < .55) return { r: 175, y: 640, step: 2, u: (p - .4) / .15 };
+  if (p < .74) { const u = easeOut((p - .55) / .19); return { r: lerp(175, 88, u), y: lerp(640, 450, u), step: 3, u }; }
+  if (p < .81) return { r: 88, y: 450, step: 4, u: (p - .74) / .07 };
+  const u = (p - .81) / .19;
+  return { r: u < .75 ? lerp(88, 352, (u / .75) ** 2) : lerp(352, 300, easeOut((u - .75) / .25)), y: lerp(450, 590, easeOut(u)), step: 5, u };
+}
+
+function rollFeint(g, p, t, frame, color) {
+  g.beginPath(); g.moveTo(455, 330); g.lineTo(545, 330); g.lineTo(1060, 1080); g.lineTo(-60, 1080); g.closePath();
+  g.fillStyle = '#d9b35c38'; g.fill(); g.lineWidth = 7; g.strokeStyle = '#f3da94'; g.stroke();
+  const b = feintAt(p);
+  const squish = b.step === 4 ? Math.sin(b.u * Math.PI) * .2 : 0; // 衝刺前先蹲一下
+  shadow(g, 500, b.y + b.r * .96, b.r);
+  const look = b.step === 2 ? Math.sin(b.u * Math.PI * 2) * .95 : 0;
+  const roll = b.step === 1 ? -((1 - p / .4) ** 2) * Math.PI * 4 : b.step === 3 ? b.u * Math.PI * 2 : b.step === 5 ? -((1 - b.u) ** 2) * Math.PI * 4 : 0;
+  g.save(); g.translate(500, b.y + b.r); g.scale(1 + squish, 1 - squish); g.translate(-500, -(b.y + b.r));
+  paintBall3d(g, 500, b.y, b.r, color, '?', roll, look, 0);
+  g.restore();
+  if (b.step === 1) comicText(g, '慢慢地…', 270, 230, 78, -.14);
+  else if (b.step === 2) comicText(g, '……？', 740, 260, 110, .14);
+  else if (b.step === 3) comicText(g, '掰掰～', 255 + Math.sin(t * 20) * 10, 240, 96, -.18);
+  else if (b.step === 4) comicText(g, '！', 500, 235, 190, 0, backOut(clamp(b.u * 2)));
+  else {
+    focusLines(g, 500, b.y, b.r + 70, 70, '#ffffffaa', frame);
+    comicText(g, '哇啊！', 270, 215, 135, -.2, backOut(clamp(b.u * 3)));
+  }
+}
+
+/* 17 聖誕樹燈道：沿著燈串一路滾下，經過的燈一顆顆亮起來 */
+const GARLAND = [[500, 215], [588, 380], [392, 500], [655, 660], [318, 845], [600, 935]];
+function garlandAt(v) {
+  const k = Math.min(GARLAND.length - 2, Math.floor(v * (GARLAND.length - 1))), u = v * (GARLAND.length - 1) - k, a = GARLAND[k], b = GARLAND[k + 1];
+  return [lerp(a[0], b[0], u), lerp(a[1], b[1], u) + Math.sin(u * Math.PI) * 30];
+}
+
+function star(g, x, y, r, turn = 0) {
+  g.beginPath();
+  for (let k = 0; k < 10; k++) { const rr = k % 2 ? r * .45 : r, a = turn - Math.PI / 2 + k * Math.PI / 5; g.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr); }
+  g.closePath(); g.fill();
+}
+
+function rollTree(g, p, t, frame, color) {
+  g.fillStyle = '#5d3a1e'; g.fillRect(455, 940, 90, 110);
+  for (const [top, bottom, half] of [[560, 975, 420], [400, 775, 320], [265, 565, 225], [175, 390, 140]]) {
+    const leaf = g.createLinearGradient(500 - half, 0, 500 + half, 0); leaf.addColorStop(0, '#0e3b2b'); leaf.addColorStop(.5, '#1e6845'); leaf.addColorStop(1, '#0a2b20');
+    g.fillStyle = leaf; g.beginPath(); g.moveTo(500, top); g.lineTo(500 + half, bottom); g.quadraticCurveTo(500, bottom + 52, 500 - half, bottom); g.closePath(); g.fill();
+  }
+  g.save(); g.shadowColor = '#ffdd77'; g.shadowBlur = 40; g.fillStyle = '#ffe38c'; star(g, 500, 170, 52 + Math.sin(t * 12) * 5); g.restore();
+  g.strokeStyle = '#e8c466aa'; g.lineWidth = 5; g.beginPath();
+  for (let i = 0; i <= 60; i++) { const [x, y] = garlandAt(i / 60); i ? g.lineTo(x, y + 12) : g.moveTo(x, y + 12); }
+  g.stroke();
+  const travel = clamp(p / .76);
+  for (let i = 1; i < 30; i++) {
+    const v = i / 30, [x, y] = garlandAt(v), on = travel >= v, bulb = ['#ff5c6c', '#ffd45c', '#66e0a3', '#7fb6ff'][i % 4];
+    g.save(); if (on) { g.shadowColor = bulb; g.shadowBlur = 28; }
+    g.fillStyle = on ? bulb : '#5a6a66'; g.beginPath(); g.arc(x, y + 20, on ? 13 + Math.sin(t * 14 + i) * 2 : 10, 0, Math.PI * 2); g.fill(); g.restore();
+  }
+  const [gx, gy] = garlandAt(travel), small = lerp(38, 92, travel);
+  const fly = clamp((p - .76) / .24), e = fly * fly * (3 - 2 * fly);
+  const x = lerp(gx, 500, e), y = lerp(gy - small * .5, 590, e) - Math.sin(Math.PI * fly) * 190, r = lerp(small, 300, e);
+  const left = (1 - p) ** 1.5;
+  paintBall3d(g, x, y, r, color, '?', -left * Math.PI * 4, (x - 500) / 250 * (1 - e) * 1.6, left * 2);
+  snowfall(g, t, 34);
+  if (p < .76) comicText(g, '叮叮噹～', 225 + Math.sin(frame) * 10, 215, 80, -.18);
+  else comicText(g, '亮燈啦！', 745, 235, 104, .16, backOut(clamp((p - .76) / .12)));
+}
+
+/* 19 聚光燈尋球：燈光到處找，球一直閃躲，最後被照個正著 */
+const track = (points, p) => {
+  const i = Math.max(1, points.findIndex(q => q[0] >= p)), a = points[i - 1], b = points[i], u = clamp((p - a[0]) / (b[0] - a[0])), e = u * u * (3 - 2 * u);
+  return a.slice(1).map((v, k) => lerp(v, b[k + 1], e));
+};
+const LIGHT = [[0, 150, 380, 170], [.18, 700, 640, 175], [.27, 770, 700, 175], [.45, 260, 660, 175], [.53, 230, 720, 175], [.66, 520, 400, 150], [.74, 500, 640, 170], [.82, 500, 600, 520], [1, 500, 590, 760]];
+const HIDER = [[0, 780, 760, 105], [.18, 760, 730, 105], [.27, 220, 740, 115], [.45, 245, 715, 115], [.53, 790, 560, 100], [.66, 780, 580, 100], [.74, 500, 690, 125], [.82, 500, 665, 140], [1, 500, 590, 300]];
+
+function rollSpotlight(g, p, t, frame, color) {
+  for (let i = 0; i < 9; i++) { // 舞台布幕
+    const fold = g.createLinearGradient(i * 112, 0, i * 112 + 112, 0); fold.addColorStop(0, '#3a0b1a'); fold.addColorStop(.5, '#8d1d33'); fold.addColorStop(1, '#3a0b1a');
+    g.fillStyle = fold; g.fillRect(i * 112, 0, 113, 830);
+  }
+  g.fillStyle = '#4a3116'; g.fillRect(0, 825, 1000, 255); g.fillStyle = '#d9b35c'; g.fillRect(0, 818, 1000, 10);
+  const [lx, ly, lr] = track(LIGHT, p), [x, y, r] = track(HIDER, p);
+  const moving = Math.abs(track(HIDER, clamp(p + .02))[0] - x) > 12;
+  shadow(g, x, lerp(870, 905, clamp((p - .8) / .2)), r);
+  if (moving) for (let i = 3; i > 0; i--) { const [ox, oy, or] = track(HIDER, clamp(p - i * .018)); g.globalAlpha = .12 * (4 - i); g.fillStyle = color; g.beginPath(); g.arc(ox, oy, or, 0, Math.PI * 2); g.fill(); }
+  g.globalAlpha = 1;
+  const settle = 1 - clamp((p - .8) / .2);
+  paintBall3d(g, x, y, r, color, '?', -(settle ** 2) * Math.PI * 2, (x - 500) / 160 * settle, 0);
+  const dark = g.createRadialGradient(lx, ly, lr * .72, lx, ly, lr * 1.12);
+  const depth = .94 * (1 - clamp((p - .82) / .16));
+  dark.addColorStop(0, 'rgba(2,4,14,0)'); dark.addColorStop(1, `rgba(2,4,14,${depth})`);
+  g.fillStyle = dark; g.fillRect(0, 0, 1000, 1080);
+  g.fillStyle = `rgba(255,236,170,${.13 * (1 - clamp((p - .82) / .12))})`; g.beginPath(); g.moveTo(480, -40); g.lineTo(520, -40); g.lineTo(lx + lr * .86, ly); g.lineTo(lx - lr * .86, ly); g.fill();
+  if (p < .27) comicText(g, '在哪裡？', 300, 215, 86, -.14);
+  else if (p < .53) comicText(g, '咻！躲開', 700, 235, 86, .14);
+  else if (p < .74) comicText(g, '又跑掉了…', 330, 215, 80, -.12);
+  else comicText(g, '抓到你了！', 330, 225, 100, -.16, backOut(clamp((p - .74) / .1)));
+}
+
+/* 6 雲霄飛車：慢慢爬上坡，停一下，再一路俯衝 */
+const COASTER = [[-170, 930], [110, 830], [250, 440], [400, 330], [520, 560], [640, 900], [860, 760], [1130, 480]];
+function coasterPoint(v) { // v：0～軌道段數，用平滑曲線串起各點
+  const n = COASTER.length - 1, i = Math.max(0, Math.min(n - 1, Math.floor(v))), u = v - i;
+  const q = k => COASTER[Math.max(0, Math.min(n, k))];
+  return [0, 1].map(d => {
+    const a = q(i - 1)[d], b = q(i)[d], c = q(i + 1)[d], e = q(i + 2)[d];
+    return .5 * (2 * b + (c - a) * u + (2 * a - 5 * b + 4 * c - e) * u * u + (3 * b - a - 3 * c + e) * u * u * u);
+  });
+}
+
+function rollCoaster(g, p, t, frame, color) {
+  g.strokeStyle = '#8a642e'; g.lineWidth = 9;
+  for (let v = .35; v < 7; v += .42) { // 支架
+    const [x, y] = coasterPoint(v);
+    g.beginPath(); g.moveTo(x, y + 14); g.lineTo(x, 1080); g.moveTo(x - 28, 1080); g.lineTo(x, Math.min(1060, y + 150)); g.lineTo(x + 28, 1080); g.stroke();
+  }
+  for (const [dy, w] of [[8, 13], [34, 8]]) { // 軌道
+    g.strokeStyle = '#f3da94'; g.lineWidth = w; g.beginPath();
+    for (let i = 0; i <= 120; i++) { const [x, y] = coasterPoint(i / 120 * 7); i ? g.lineTo(x, y + dy) : g.moveTo(x, y + dy); }
+    g.stroke();
+  }
+  let v, r;
+  if (p < .42) { const u = p / .42; v = lerp(.55, 2.9, u); r = lerp(58, 92, u); }
+  else if (p < .56) { const u = (p - .42) / .14; v = 2.9 + Math.sin(u * Math.PI) * .12 + u * .1; r = 92; }
+  else { const u = clamp((p - .56) / .26); v = lerp(3, 5.6, u * u); r = lerp(92, 135, u); }
+  const [tx, ty] = coasterPoint(v), fly = clamp((p - .82) / .18), e = fly * fly * (3 - 2 * fly);
+  const x = lerp(tx, 500, e), y = lerp(ty - r * .88, 590, e) - Math.sin(Math.PI * fly) * 150;
+  if (p > .6 && p < .86) for (let i = 4; i > 0; i--) { const [ox, oy] = coasterPoint(Math.max(3, v - i * .16)); g.globalAlpha = .1 * (5 - i); g.fillStyle = color; g.beginPath(); g.arc(ox, oy - r * .88, r * (1 - i * .08), 0, Math.PI * 2); g.fill(); }
+  g.globalAlpha = 1;
+  const left = (1 - p) ** 1.4;
+  paintBall3d(g, x, y, lerp(r, 300, e), color, '?', -left * Math.PI * 5, (x - 500) / 300 * (1 - e) * 2.2, left * 1.5);
+  if (p < .42) comicText(g, '喀啦喀啦…', 300 + Math.sin(frame * 3) * 8, 200, 80, -.12);
+  else if (p < .56) comicText(g, '要下去了…', 690, 220 + Math.sin(t * 60) * 6, 84, .12);
+  else if (p < .9) { comicText(g, '呀呼——！', 350, 230, 112, -.2, backOut(clamp((p - .56) / .1))); focusLines(g, x, y, r + 150, 50, '#ffffff77', frame); }
+}
+
+/* 10 彈珠台：撞到燈柱反彈，一路叮叮響 */
+const PIN_PATH = [[0, 1120, 130, 62], [.17, 335, 365, 72], [.34, 700, 515, 82], [.5, 320, 700, 94], [.66, 650, 335, 108], [.8, 500, 775, 128], [1, 500, 590, 300]];
+const BUMPERS = [[.17, 222, 335, '#e0526b'], [.34, 820, 500, '#4fbf8b'], [.5, 195, 728, '#6fa8ff'], [.66, 730, 232, '#ffcf55'], [.8, 500, 950, '#e0526b']];
+
+function rollPinball(g, p, t, frame, color) {
+  g.fillStyle = '#0a1230'; g.fillRect(70, 110, 860, 920);
+  g.lineWidth = 18; g.strokeStyle = '#d9b35c'; g.strokeRect(70, 110, 860, 920);
+  for (let i = 0; i < 44; i++) { // 邊框跑馬燈
+    const side = i < 22, k = i % 22, y = 140 + k * 41;
+    g.fillStyle = (i + frame) % 3 ? '#8a6a2e' : '#ffeaa6'; g.beginPath(); g.arc(side ? 96 : 904, y, 8, 0, Math.PI * 2); g.fill();
+  }
+  for (const [at, x, y, hue] of BUMPERS) {
+    const since = p - at, lit = since >= 0 && since < .13, grow = lit ? 1 + (1 - since / .13) * .24 : 1;
+    g.save(); if (lit) { g.shadowColor = hue; g.shadowBlur = 55; }
+    g.fillStyle = lit ? '#fff6d0' : '#1c2c5c'; g.beginPath(); g.arc(x, y, 66 * grow, 0, Math.PI * 2); g.fill();
+    g.lineWidth = 16; g.strokeStyle = hue; g.stroke(); g.fillStyle = hue; star(g, x, y, 34 * grow, lit ? since * 20 : 0); g.restore();
+    if (since >= 0 && since < .17) {
+      g.strokeStyle = `rgba(255,240,180,${1 - since / .17})`; g.lineWidth = 8; g.beginPath(); g.arc(x, y, 80 + since * 750, 0, Math.PI * 2); g.stroke();
+      comicText(g, '叮！', Math.max(190, Math.min(810, x + (x < 500 ? 110 : -110))), Math.max(190, y - 105), 82, x < 500 ? -.18 : .18, backOut(clamp(since * 18)));
+    }
+  }
+  const at = q => track(PIN_PATH, clamp(q));
+  const [x, y] = at(p), r = p < .8 ? at(p)[2] : lerp(128, 300, clamp((p - .8) / .2));
+  // 撞擊之間走直線，速度固定，反彈才俐落
+  const i = Math.max(1, PIN_PATH.findIndex(q => q[0] >= p)), a = PIN_PATH[i - 1], b = PIN_PATH[i], u = clamp((p - a[0]) / (b[0] - a[0]));
+  const bx = i < PIN_PATH.length - 1 ? lerp(a[1], b[1], u) : x, by = i < PIN_PATH.length - 1 ? lerp(a[2], b[2], u) : y - Math.sin(Math.PI * u) * 170;
+  for (let k = 5; k > 0; k--) { const [ox, oy] = at(p - k * .017); if (p < .8) { g.fillStyle = `rgba(255,225,140,${.1 * (6 - k)})`; g.beginPath(); g.arc(ox, oy, r * (.5 - k * .06), 0, Math.PI * 2); g.fill(); } }
+  const left = (1 - p) ** 1.4;
+  paintBall3d(g, bx, by, r, color, '?', -left * Math.PI * 6, (bx - 500) / 200 * left * 2, left * 2.5);
+}
+
+/* 12 走鋼索：搖搖晃晃，差點掉下去，最後被繩子彈到鏡頭前 */
+function ropeAt(p, t) {
+  if (p < .34) { const u = p / .34; return { x: lerp(120, 410, u), tilt: Math.sin(u * Math.PI * 5) * .12, dip: 55, word: 1 }; }
+  if (p < .62) { const u = (p - .34) / .28, sway = Math.sin(u * Math.PI * 4) * Math.sin(u * Math.PI); return { x: 410 + sway * 105, tilt: sway * .85, dip: 55 + Math.abs(sway) * 70, word: 2 }; }
+  if (p < .76) { const u = (p - .62) / .14; return { x: lerp(410, 500, easeOut(u)), tilt: 0, dip: 55, word: 3 }; }
+  const u = clamp((p - .76) / .11);
+  return { x: 500, tilt: 0, dip: p < .87 ? lerp(55, 260, easeOut(u)) : 260, word: 4 };
+}
+
+function rollRope(g, p, t, frame, color) {
+  for (let i = 0; i < 90; i++) { g.fillStyle = ['#ffd97a', '#ffffff', '#ff9d7a'][i % 3] + '99'; g.fillRect(rnd(i) * 1000, 880 + rnd(i + 40) * 190, 5 + rnd(i + 3) * 8, 7); } // 遠方燈火
+  for (const x of [55, 945]) { g.fillStyle = '#8a642e'; g.fillRect(x - 17, 560, 34, 520); g.fillStyle = '#f3da94'; g.fillRect(x - 55, 545, 110, 28); }
+  const b = ropeAt(p, t), r = 92, snap = clamp((p - .87) / .13);
+  const wire = snap ? 640 + 55 + Math.sin(snap * Math.PI * 7) * 190 * (1 - snap) - snap * 55 : 640 + b.dip;
+  g.strokeStyle = '#f3da94'; g.lineWidth = 11; g.beginPath(); g.moveTo(55, 560); g.quadraticCurveTo(b.x * .5 + 40, wire - 15, b.x, wire); g.quadraticCurveTo(b.x * .5 + 460, wire - 15, 945, 560); g.stroke();
+  const e = snap * snap * (3 - 2 * snap);
+  const x = lerp(b.x + Math.sin(b.tilt) * r * 1.5, 500, e), y = lerp(wire - Math.cos(b.tilt) * r - 6, 590, e) - Math.sin(Math.PI * snap) * 250, size = lerp(r, 300, e);
+  const walked = (1 - clamp(p / .76)) ;
+  paintBall3d(g, x, y, size, color, '?', -((1 - snap) ** 2) * (snap ? Math.PI * 4 : 0), -walked * 5 * (1 - e), -b.tilt * 1.1);
+  if (b.word === 2) {
+    for (let i = 0; i < 6; i++) { const u = (t * 2.4 + rnd(i)) % 1, side = i % 2 ? 1 : -1; g.fillStyle = `rgba(150,215,255,${1 - u})`; g.beginPath(); g.ellipse(x + side * (r + 25 + u * 90), y - 55 - Math.sin(u * 3) * 60, 11, 18, side * .7, 0, Math.PI * 2); g.fill(); }
+    comicText(g, '啊啊啊…！', 500 + Math.sin(t * 55) * 16, 250, 108, Math.sin(t * 20) * .13);
+  } else if (b.word === 1) comicText(g, '小心翼翼…', 300, 260, 82, -.12);
+  else if (b.word === 3) comicText(g, '呼～好險', 700, 260, 92, .12);
+  else if (snap) comicText(g, '彈——！', 335, 230, 125, -.2, backOut(clamp(snap * 3)));
+  else comicText(g, '咦？', 720, 270, 110, .16);
+}
+
+/* 16 煙囪驚喜：煙囪裡一路咕咚響，球掉進壁爐，揚起金粉滾出來 */
+function fireplace(g, t, shake) {
+  g.fillStyle = '#5a1f24'; g.fillRect(0, 0, 1000, 880);
+  for (let row = 0; row < 18; row++) for (let col = -1; col < 8; col++) { g.fillStyle = rnd(row * 9 + col + 3) > .5 ? '#7a2c30' : '#6b252b'; g.fillRect(col * 142 + (row % 2) * 71 + 4, row * 49 + 4, 134, 41); }
+  g.fillStyle = '#3d2413'; g.fillRect(0, 880, 1000, 200);
+  g.save(); g.translate(Math.sin(t * 90) * shake * 9, 0);
+  g.fillStyle = '#cdb995'; g.fillRect(150, 520, 700, 400); g.fillStyle = '#e9dcbc'; g.fillRect(110, 470, 780, 72); g.fillStyle = '#d9b35c'; g.fillRect(110, 536, 780, 12);
+  g.fillStyle = '#100a0a'; g.beginPath(); g.moveTo(265, 920); g.lineTo(265, 700); g.quadraticCurveTo(500, 520, 735, 700); g.lineTo(735, 920); g.fill();
+  const warm = g.createRadialGradient(500, 910, 20, 500, 910, 300); warm.addColorStop(0, '#ffb44799'); warm.addColorStop(1, '#ffb44700');
+  g.fillStyle = warm; g.fillRect(265, 640, 470, 280);
+  for (const [x, hue] of [[190, '#b3203c'], [330, '#1e6845'], [670, '#b3203c'], [810, '#1e6845']]) { // 聖誕襪
+    g.fillStyle = hue; g.beginPath(); g.moveTo(x - 32, 560); g.lineTo(x + 32, 560); g.lineTo(x + 32, 650); g.quadraticCurveTo(x + 36, 700, x - 20, 698); g.quadraticCurveTo(x - 66, 690, x - 52, 660); g.lineTo(x - 32, 640); g.closePath(); g.fill();
+    g.fillStyle = '#fff8ea'; g.fillRect(x - 40, 546, 80, 28);
+  }
+  g.restore();
+}
+
+function puff(g, cx, cy, u) {
+  for (let i = 0; i < 26; i++) {
+    const a = Math.PI + rnd(i) * Math.PI, d = easeOut(u) * (90 + rnd(i + 4) * 330);
+    g.fillStyle = i % 3 ? `rgba(70,58,62,${.85 * (1 - u)})` : `rgba(255,212,110,${1 - u})`;
+    g.beginPath(); g.arc(cx + Math.cos(a) * d, cy + Math.sin(a) * d * .75, (i % 3 ? 34 + rnd(i + 2) * 62 : 7 + rnd(i) * 11) * (.5 + u * .7), 0, Math.PI * 2); g.fill();
+  }
+}
+
+function rollChimney(g, p, t, frame, color) {
+  const bumps = p < .46;
+  fireplace(g, t, bumps ? Math.max(0, Math.sin(p / .46 * Math.PI * 6)) : 0);
+  if (bumps) {
+    const u = p / .46, y = lerp(40, 430, u);
+    g.strokeStyle = '#ffe3a0'; g.lineWidth = 9; // 煙囪裡的震動往下移
+    for (let i = 1; i <= 3; i++) for (const side of [-1, 1]) { g.globalAlpha = 1 - i * .26; g.beginPath(); g.arc(500 + side * 20, y, 45 + i * 32 + Math.sin(t * 30) * 8, side > 0 ? -.55 : Math.PI - .55, side > 0 ? .55 : Math.PI + .55); g.stroke(); }
+    g.globalAlpha = 1;
+    for (let i = 0; i < 14; i++) { const v = (t * 1.7 + rnd(i)) % 1; g.fillStyle = `rgba(40,30,30,${1 - v})`; g.beginPath(); g.arc(360 + rnd(i + 8) * 280, 650 + v * 250, 5 + rnd(i + 1) * 11, 0, Math.PI * 2); g.fill(); }
+    comicText(g, '咕咚…咕咚…', 500 + Math.sin(frame * 5) * 14, 225, 86, Math.sin(frame * 2) * .06);
+    return;
+  }
+  const drop = clamp((p - .46) / .12), out = clamp((p - .66) / .34), e = out * out * (3 - 2 * out);
+  const dropY = drop < 1 ? lerp(560, 830, drop * drop) : 830 - Math.abs(Math.sin(clamp((p - .58) / .08) * Math.PI)) * 70;
+  const y = lerp(dropY, 590, e), r = lerp(92, 300, e);
+  shadow(g, 500, lerp(922, 905, e), r, .5);
+  paintBall3d(g, 500, y, r, color, '?', -((1 - p) ** 2) * Math.PI * 12 * (1 - e), Math.sin(out * Math.PI * 2) * .6 * (1 - out), (1 - drop) * 1.5);
+  if (p >= .58 && p < .92) puff(g, 500, 890, (p - .58) / .34);
+  if (p < .8) comicText(g, '砰！', 250, 280, 150, -.2, backOut(clamp((p - .56) / .1)));
+  else comicText(g, '聖誕快樂！', 500, 215, 100, -.08, backOut(clamp((p - .8) / .12)));
+}
+
+/* 5 S 形彎道：沿著蜿蜒滑道左右甩尾 */
+const SNAKE = [[505, 215], [715, 330], [290, 475], [760, 655], [255, 850], [560, 1100]];
+function snakePoint(v) { // v：0～段數，平滑曲線
+  const n = SNAKE.length - 1, i = Math.max(0, Math.min(n - 1, Math.floor(v))), u = v - i;
+  const q = k => SNAKE[Math.max(0, Math.min(n, k))];
+  return [0, 1].map(d => {
+    const a = q(i - 1)[d], b = q(i)[d], c = q(i + 1)[d], e = q(i + 2)[d];
+    return .5 * (2 * b + (c - a) * u + (2 * a - 5 * b + 4 * c - e) * u * u + (3 * b - a - 3 * c + e) * u * u * u);
+  });
+}
+
+function rollSnake(g, p, t, frame, color) {
+  const edge = side => Array.from({ length: 101 }, (_, i) => { const [x, y] = snakePoint(i / 20); return [x + side * (16 + i * 1.5), y]; });
+  const left = edge(-1), right = edge(1);
+  g.beginPath(); left.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); [...right].reverse().forEach(([x, y]) => g.lineTo(x, y)); g.closePath();
+  g.fillStyle = '#d9b35c3d'; g.fill();
+  g.strokeStyle = '#f3da94'; g.lineWidth = 9;
+  for (const side of [left, right]) { g.beginPath(); side.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.stroke(); }
+  const go = clamp(p / .84), v = go * 4.15, [tx, ty] = snakePoint(v), [ax] = snakePoint(v + .22), bend = Math.max(-1, Math.min(1, (ax - tx) / 170));
+  const small = lerp(36, 150, go * go);
+  const fly = clamp((p - .84) / .16), e = fly * fly * (3 - 2 * fly);
+  const x = lerp(tx, 500, e), y = lerp(ty - small * .75, 590, e) - Math.sin(Math.PI * fly) * 120, r = lerp(small, 300, e);
+  shadow(g, x, lerp(ty + small * .15, 905, e), r, .42);
+  const turning = Math.abs(bend) < .45 && p > .1 && p < .8;
+  if (turning) for (let i = 0; i < 16; i++) { // 甩尾火花
+    const u = (t * 3.5 + rnd(i)) % 1, side = tx > 500 ? 1 : -1;
+    g.strokeStyle = `rgba(255,216,107,${1 - u})`; g.lineWidth = 6; g.beginPath();
+    const sx = x + side * (r * .75 + u * 150 * rnd(i + 3)), sy = y + r * .75 - u * 120 * rnd(i + 9);
+    g.moveTo(sx, sy); g.lineTo(sx + side * 36, sy - 12); g.stroke();
+  }
+  const rest = (1 - p) ** 1.4;
+  paintBall3d(g, x, y, r, color, '?', -rest * Math.PI * 6, bend * 1.1 * (1 - e), -bend * .55 * (1 - e));
+  if (p < .84) comicText(g, tx > 500 ? '右甩～！' : '左甩～！', tx > 500 ? 285 : 710, 235, 92, tx > 500 ? -.18 : .18);
+  else comicText(g, '衝線啦！', 300, 235, 110, -.16, backOut(clamp((p - .84) / .1)));
+}
+
+/* 7 樓梯咚咚：沿紅毯樓梯一階一階跳下來 */
+const STAIRS = [[170, 390], [350, 505], [535, 625], [725, 750]]; // [中心 x, 階面 y]
+const STAIR_HOPS = [[0, -90, 200, 55], [.17, 170, 390, 65], [.33, 350, 505, 80], [.49, 535, 625, 96], [.65, 725, 750, 114], [.8, 520, 945, 142]]; // [時間, x, 落點 y, 半徑]
+
+function rollStairs(g, p, t, frame, color) {
+  g.fillStyle = '#3a2412'; g.fillRect(0, 945, 1000, 135);
+  STAIRS.forEach(([x, y], i) => {
+    const since = p - STAIR_HOPS[i + 1][0], lit = since >= 0 && since < .14, w = 190 + i * 12;
+    g.fillStyle = '#b8a37c'; g.fillRect(x - w / 2, y + 22, w, 945 - y);
+    g.fillStyle = lit ? '#fff0b8' : '#efe3c4'; g.fillRect(x - w / 2 - 12, y, w + 24, 28);
+    g.fillStyle = '#a3203a'; g.fillRect(x - w * .28, y + 28, w * .56, 917 - y); // 紅毯
+    g.fillStyle = '#d9b35c'; g.fillRect(x - w * .28, y + 28, 9, 917 - y); g.fillRect(x + w * .28 - 9, y + 28, 9, 917 - y);
+    if (lit) { g.strokeStyle = `rgba(255,236,180,${1 - since / .14})`; g.lineWidth = 12; g.beginPath(); g.ellipse(x, y + 5, 90 + since * 900, 20 + since * 190, 0, 0, Math.PI * 2); g.stroke(); }
+  });
+  const last = STAIR_HOPS.at(-1);
+  let x, y, r, squash = 0;
+  if (p <= last[0]) {
+    const i = Math.max(1, STAIR_HOPS.findIndex(h => h[0] >= p)), a = STAIR_HOPS[i - 1], b = STAIR_HOPS[i], u = clamp((p - a[0]) / (b[0] - a[0]));
+    r = lerp(a[3], b[3], u); x = lerp(a[1], b[1], u); y = lerp(a[2] - a[3], b[2] - b[3], u) - Math.sin(Math.PI * u) * 130;
+  } else {
+    const u = clamp((p - last[0]) / (1 - last[0]));
+    r = lerp(last[3], 300, u); x = lerp(last[1], 500, u); y = lerp(last[2] - last[3], 590, u) - Math.sin(Math.PI * u) * 260;
+  }
+  STAIR_HOPS.slice(1).forEach(([at, hx, hy], k) => {
+    if (Math.abs(p - at) < .035) squash = 1 - Math.abs(p - at) / .035;
+    const since = (p - at) / .18;
+    if (since >= 0 && since <= 1) comicText(g, k === 4 ? '咚咚！' : '咚！', Math.min(790, hx + 175), Math.max(200, hy - 170), 62 + k * 12, k % 2 ? .18 : -.18, backOut(clamp(since * 4)));
+  });
+  g.save(); g.translate(x, y + r); g.scale(1 + squash * .17, 1 - squash * .2); g.translate(-x, -(y + r));
+  const rest = (1 - p) ** 1.4;
+  paintBall3d(g, x, y, r, color, '?', -rest * Math.PI * 4, (x - 500) / 300 * rest * 1.5, rest * 2.2);
+  g.restore();
+}
+
+/* 8 彈簧床：越彈越高，飛出畫面，再從天而降 */
+const SPRING = [[0, 90, 105], [.17, 718, 110], [.35, 380, 122], [.51, 718, 135], [.66, -380, 145]]; // [時間, 球心 y, 半徑]；y=718 是踩到床面
+
+function rollTrampoline(g, p, t, frame, color) {
+  const press = Math.max(0, ...[.17, .51].map(at => 1 - Math.abs(p - at) / .065));
+  const bed = 840, sag = press * 120;
+  g.strokeStyle = '#cfd6e6'; g.lineWidth = 18; g.lineCap = 'round';
+  for (const x of [150, 330, 670, 850]) { g.beginPath(); g.moveTo(x, bed); g.lineTo(x + (x < 500 ? -35 : 35), 1010); g.stroke(); }
+  g.strokeStyle = '#10142e'; g.lineWidth = 34; g.beginPath(); g.moveTo(120, bed); g.quadraticCurveTo(500, bed + sag * 2, 880, bed); g.stroke();
+  g.strokeStyle = '#f3da94'; g.lineWidth = 8; g.beginPath(); g.moveTo(120, bed - 15); g.quadraticCurveTo(500, bed - 15 + sag * 2, 880, bed - 15); g.stroke();
+  g.fillStyle = '#e0526b'; g.fillRect(95, bed - 24, 70, 48); g.fillRect(835, bed - 24, 70, 48);
+  if (p < .66) {
+    const i = Math.max(1, SPRING.findIndex(h => h[0] >= p)), a = SPRING[i - 1], b = SPRING[i], u = clamp((p - a[0]) / (b[0] - a[0]));
+    const falling = b[1] > a[1], y = lerp(a[1], b[1], falling ? u * u : 1 - (1 - u) ** 2) + sag * .75, r = lerp(a[2], b[2], u);
+    const x = 500 + Math.sin(p * 11) * 45;
+    shadow(g, x, bed + sag + 20, r * (1 - clamp((718 - y) / 800)), .4);
+    if (!falling) for (let k = 3; k > 0; k--) { g.globalAlpha = .1 * (4 - k); g.fillStyle = color; g.beginPath(); g.arc(x, y + k * 62, r * (1 - k * .1), 0, Math.PI * 2); g.fill(); }
+    g.globalAlpha = 1;
+    g.save(); g.translate(x, y + r); g.scale(1 + press * .24, 1 - press * .24); g.translate(-x, -(y + r));
+    paintBall3d(g, x, y, r, color, '?', p * 11, Math.sin(p * 8) * .7, p * 4);
+    g.restore();
+    comicText(g, p < .35 ? '咚～～' : '再高一點！', p < .35 ? 250 : 270, 240, 92, -.16);
+  } else if (p < .79) {
+    for (let k = 0; k < 8; k++) { const u = (t * 2 + rnd(k)) % 1; g.fillStyle = `rgba(255,236,170,${1 - u})`; star(g, 320 + rnd(k + 4) * 360, 140 + u * 150, 12 + rnd(k) * 14, u * 5); }
+    comicText(g, '飛出去了？！', 500 + Math.sin(frame * 3) * 12, 450, 108, -.06, backOut(clamp((p - .66) / .08)));
+  } else {
+    const u = clamp((p - .79) / .21), y = u < .78 ? lerp(-340, 640, (u / .78) ** 2) : lerp(640, 590, easeOut((u - .78) / .22)), r = lerp(150, 300, easeOut(u));
+    focusLines(g, 500, 590, 390, 60, '#ffffff66', frame);
+    shadow(g, 500, 910, r * u, .45);
+    paintBall3d(g, 500, y, r, color, '?', -((1 - u) ** 2) * Math.PI * 4, 0, (1 - u) * 1.2);
+    comicText(g, '回來啦！', 280, 225, 112, -.18, backOut(clamp(u * 3)));
+  }
+}
+
+/* 13 迴力鏢：飛出畫面，繞一大圈又飛回來 */
+const BOOMERANG = [[0, 500, 640, 70], [.13, 760, 560, 105], [.27, 1250, 390, 130], [.42, -330, 250, 45], [.56, 150, 300, 62], [.68, 520, 215, 80], [.78, 815, 390, 112], [.88, 660, 700, 185], [1, 500, 590, 300]];
+function boomerangAt(p) { // .27～.42 之間球在畫面外繞到另一邊
+  if (p > .27 && p < .42) return null;
+  const part = p <= .27 ? BOOMERANG.slice(0, 3) : BOOMERANG.slice(3);
+  const i = Math.max(1, part.findIndex(q => q[0] >= p)), a = part[i - 1], b = part[i], u = clamp((p - a[0]) / (b[0] - a[0]));
+  const q = k => part[Math.max(0, Math.min(part.length - 1, k))];
+  return [1, 2, 3].map(d => {
+    const w = q(i - 2)[d], x = a[d], y = b[d], z = q(i + 1)[d];
+    return .5 * (2 * x + (y - w) * u + (2 * w - 5 * x + 4 * y - z) * u * u + (3 * x - w - 3 * y + z) * u * u * u);
+  });
+}
+
+function rollBoomerang(g, p, t, frame, color) {
+  for (let i = 0; i < 55; i++) { g.fillStyle = `rgba(255,255,255,${.25 + .55 * Math.abs(Math.sin(t * 3 + i))})`; g.beginPath(); g.arc(rnd(i) * 1000, rnd(i + 80) * 1000, 2 + rnd(i + 2) * 3, 0, Math.PI * 2); g.fill(); }
+  for (let i = 1; i <= 22; i++) { // 金色飛行軌跡
+    const o = boomerangAt(clamp(p - i * .011));
+    if (!o) continue;
+    g.fillStyle = `rgba(255,218,125,${.6 * (1 - i / 23) * (1 - clamp((p - .88) / .12))})`; g.beginPath(); g.arc(o[0], o[1], Math.max(4, o[2] * .3 * (1 - i / 26)), 0, Math.PI * 2); g.fill();
+  }
+  const b = boomerangAt(p);
+  if (b) {
+    const [x, y, r] = b, rest = (1 - p) ** 1.3;
+    paintBall3d(g, x, y, Math.max(20, r), color, '?', -rest * Math.PI * 2, rest * Math.PI * 8, Math.sin(p * 14) * .4 * (1 - p));
+  }
+  if (p < .27) comicText(g, '咻～飛走了', 330, 235, 86, -.16);
+  else if (p < .42) comicText(g, '咦？去哪了？', 500 + Math.sin(frame * 2) * 60, 560, 100, Math.sin(frame) * .06);
+  else if (p < .8) comicText(g, '嗡嗡嗡…', 300, 800, 82, -.1);
+  else comicText(g, '回來啦！', 290, 225, 112, -.18, backOut(clamp((p - .8) / .12)));
+}
+
+const ROLLS = {
+  A: { no: 1, name: '正面衝刺', paint: rollRush, lines: true },
+  B: { no: 2, name: '天降彈跳', paint: rollDrop, lines: true },
+  C: { no: 3, name: '急速煞車', paint: rollBrake, lines: false },
+  D: { no: 4, name: '聖誕雪坡', paint: rollSnow, lines: false },
+  E: { no: 14, name: '禮物盒開箱', paint: rollGift, lines: true },
+  F: { no: 15, name: '聖誕雪橇', paint: rollSleigh, lines: false },
+  G: { no: 18, name: '黑膠唱片', paint: rollVinyl, lines: false },
+  H: { no: 20, name: '香檳開瓶', paint: rollChampagne, lines: false },
+  I: { no: 9, name: '鋼琴跳鍵', paint: rollPiano, lines: false },
+  J: { no: 11, name: '假動作', paint: rollFeint, lines: false, roll: 2.7 },
+  K: { no: 17, name: '聖誕樹燈道', paint: rollTree, lines: false },
+  L: { no: 19, name: '聚光燈尋球', paint: rollSpotlight, lines: false, roll: 2.7 },
+  M: { no: 6, name: '雲霄飛車', paint: rollCoaster, lines: false },
+  N: { no: 10, name: '彈珠台', paint: rollPinball, lines: false },
+  O: { no: 12, name: '走鋼索', paint: rollRope, lines: false },
+  P: { no: 16, name: '煙囪驚喜', paint: rollChimney, lines: false },
+  Q: { no: 5, name: 'S 形彎道', paint: rollSnake, lines: true },
+  R: { no: 7, name: '樓梯咚咚', paint: rollStairs, lines: false },
+  S: { no: 8, name: '彈簧床', paint: rollTrampoline, lines: false },
+  T: { no: 13, name: '迴力鏢', paint: rollBoomerang, lines: false }
+};
+const byNumber = () => Object.keys(ROLLS).sort((a, b) => ROLLS[a].no - ROLLS[b].no);
+
+// 播放順序：隨機＝全部播過一次才重新洗牌；依序＝照編號一直輪流。紀錄存起來，重新整理後接著播
+function nextRoll() {
+  const kinds = byNumber();
+  let next;
+  if (state.rollOrder === 'loop') next = kinds[(kinds.indexOf(state.lastRoll) + 1) % kinds.length];
+  else {
+    let bag = (state.rollBag || []).filter(k => ROLLS[k]);
+    if (!bag.length) {
+      bag = [...kinds];
+      for (let i = bag.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [bag[i], bag[j]] = [bag[j], bag[i]]; }
+      if (bag[0] === state.lastRoll) bag.push(bag.shift()); // 換輪時不連續播同一種
+    }
+    next = bag.shift();
+    state.rollBag = bag;
+  }
+  state.lastRoll = next; save();
+  return next;
+}
+
+function paintCut(g, t, n, kind = 'A') {
+  const long = rollSeconds(kind), color = colorOf(n), p = clamp((t - .12) / (long - .12)), hit = t - long;
+  const open = easeOut(clamp(t / .18)) * (1 - clamp((t - long - CUT.hold) / CUT.out) ** 2);
   g.clearRect(0, 0, 1000, 1080);
   g.save();
   const shake = hit > 0 && hit < .35 ? (1 - hit / .35) * 24 : 0;
@@ -877,24 +1949,14 @@ function paintCut(g, t, n) {
   bg.addColorStop(0, hit > 0 ? '#fff3c4' : '#4a6fc4'); bg.addColorStop(.45, hit > 0 ? '#e3ab3d' : '#16295c'); bg.addColorStop(1, '#050a1c');
   g.fillStyle = bg; g.fillRect(0, 0, 1000, 1080);
   const frame = Math.floor(t * 14); // 刻意跳格，像手繪動畫
-  focusLines(g, 500, 570, hit > 0 ? 390 : 430 - 90 * p, 90, hit > 0 ? '#ffffffd0' : '#ffffff55', frame);
+  if (hit >= 0 || ROLLS[kind].lines) focusLines(g, 500, 570, hit > 0 ? 390 : 430 - 90 * p, 90, hit > 0 ? '#ffffffd0' : '#ffffff55', frame);
 
   if (hit < 0) {
-    // 木紋滑道
-    g.beginPath(); g.moveTo(455, 330); g.lineTo(545, 330); g.lineTo(1060, 1080); g.lineTo(-60, 1080); g.closePath();
-    g.fillStyle = '#d9b35c38'; g.fill(); g.lineWidth = 7; g.strokeStyle = '#f3da94'; g.stroke();
-    const b = ballAt(p);
-    g.beginPath(); g.ellipse(b.x, b.floor + b.r * .96, b.r * .85, b.r * .16, 0, 0, Math.PI * 2); g.fillStyle = '#00000070'; g.fill();
-    for (let i = 3; i > 0; i--) { // 殘影
-      const o = ballAt(clamp(p - i * .045));
-      g.globalAlpha = .13 * (4 - i) * (1 - p);
-      g.beginPath(); g.arc(o.x, o.y, o.r, 0, Math.PI * 2); g.fillStyle = color; g.fill();
+    if (kind === 'B') { // 落地時震動
+      const jolt = Math.max(0, ...LANDINGS.map(([at]) => p >= at && p < at + .07 ? 1 - (p - at) / .07 : 0));
+      g.translate(0, Math.sin(t * 120) * jolt * 18);
     }
-    g.globalAlpha = 1;
-    // 朝鏡頭翻滾 3 圈，左右彈跳時跟著傾斜，停下時剛好正面朝前
-    const left = (1 - p) ** 2;
-    paintBall3d(g, b.x, b.y, b.r, color, '?', -left * Math.PI * 6, Math.sin(p * Math.PI * 4) * .55 * (1 - p), -(b.x - 500) / 330 * .8);
-    if (p > .08) comicText(g, '咕嚕咕嚕…', 270 + Math.sin(frame) * 14, 190 + Math.cos(frame * 2) * 10, 76, -.18);
+    ROLLS[kind].paint(g, p, t, frame, color);
   } else {
     g.save(); g.translate(500, 570); g.rotate(hit * .5);
     g.fillStyle = '#ffffff40';
@@ -903,6 +1965,7 @@ function paintCut(g, t, n) {
     const pop = backOut(clamp(hit / .3));
     const wobble = Math.exp(-hit * 4.5) * Math.cos(hit * 15); // 停下後左右晃幾下
     paintBall3d(g, 500, 590, 310 * (.86 + .14 * pop), color, String(n), wobble * .28, wobble * .6, wobble * -.1);
+    if (kind === 'D') { snowBurst(g, hit); snowfall(g, t, 34); }
     comicText(g, '登登！', 745, 185, 120, .16, backOut(clamp(hit / .25)));
     for (let i = 0; i < 12; i++) { // 星星
       const a = i * 2.4, d = 330 + (i % 3) * 55 + hit * 70, size = (14 + (i % 4) * 7) * clamp(hit * 6) * (.7 + .3 * Math.sin(hit * 18 + i));
@@ -920,26 +1983,64 @@ function paintCut(g, t, n) {
   g.restore();
 }
 
-// 過場音效：滾動的低鼓聲，停下時一聲亮鈴
-function cutSound() {
+// 沙沙、咻、碎裂聲：用雜訊加濾波合成
+function noise(at, length, volume, from, to = from) {
+  const buffer = audio.createBuffer(1, Math.ceil(audio.sampleRate * length), audio.sampleRate), data = buffer.getChannelData(0);
+  for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+  const src = audio.createBufferSource(), filter = audio.createBiquadFilter(), gain = audio.createGain();
+  src.buffer = buffer; filter.type = 'bandpass'; filter.Q.value = 1.2;
+  filter.frequency.setValueAtTime(from, at); filter.frequency.exponentialRampToValueAtTime(to, at + length);
+  gain.gain.setValueAtTime(0, at); gain.gain.linearRampToValueAtTime(volume, at + length * .15); gain.gain.exponentialRampToValueAtTime(.001, at + length);
+  src.connect(filter).connect(gain).connect(audio.destination);
+  src.start(at); src.stop(at + length);
+}
+
+function slide(from, to, at, length, volume, type = 'sawtooth') {
+  const osc = audio.createOscillator(), gain = audio.createGain();
+  osc.type = type; osc.frequency.setValueAtTime(from, at); osc.frequency.exponentialRampToValueAtTime(to, at + length);
+  gain.gain.setValueAtTime(volume, at); gain.gain.exponentialRampToValueAtTime(.001, at + length);
+  osc.connect(gain).connect(audio.destination);
+  osc.start(at); osc.stop(at + length);
+}
+
+// 過場音效：每種滾法不同，停下時都是同一聲亮鈴
+function cutSound(kind) {
   if (!state.spinMusic || !audio) return;
-  let at = audio.currentTime + .12, gap = .13;
-  while (at < audio.currentTime + CUT.roll - .1) { tone(95, at, .09, .22); at += gap; gap *= .93; if (gap < .055) gap = .055; }
-  at = audio.currentTime + CUT.roll;
-  [523.25, 659.25, 783.99, 1046.5].forEach(f => chime(f, at, 1.1, .1));
+  const start = audio.currentTime + .12, span = rollSeconds(kind) - .12, when = p => start + p * span;
+  if (kind === 'B') LANDINGS.forEach(([p], k) => { tone(78 + k * 8, when(p), .22, .3 + k * .07); noise(when(p), .12, .18, 500); });
+  else if (kind === 'C') { noise(start, span * .46, .3, 350, 2600); slide(1500, 620, when(.46), span * .18, .07); noise(when(.46), span * .18, .22, 3200, 1800); }
+  else if (kind === 'D') { for (let p = 0; p < .84; p += .09) noise(when(p), .16, .08 + p * .16, 1400, 900); noise(when(.86), .16, .22, 2600); noise(when(1), .5, .4, 900, 250); }
+  else if (kind === 'E') { let p = 0, gap = .085; while (p < .53) { noise(when(p), .04, .2, 1800); tone(240 + p * 300, when(p), .05, .12); p += gap; gap = Math.max(.03, gap * .86); } tone(170, when(.55), .18, .4); noise(when(.55), .22, .25, 900, 3200); }
+  else if (kind === 'F') { for (let p = 0; p < .5; p += .075) { chime(2093, when(p), .12, .05); chime(2637, when(p + .035), .1, .035); } slide(1250, 420, when(.38), span * .6, .05, 'sine'); }
+  else if (kind === 'G') { slide(110, 520, start, span * .74, .08, 'triangle'); for (let p = 0; p < .74; p += .11) noise(when(p), .05, .1, 4200); noise(when(.76), span * .24, .3, 500, 3000); }
+  else if (kind === 'H') { noise(start, span * .44, .16, 3200, 7000); tone(165, when(.46), .2, .5); noise(when(.46), .14, .35, 1200); for (let i = 0; i < 18; i++) tone(900 + rnd(i) * 1500, when(.5 + i * .025), .06, .05); }
+  else if (kind === 'I') KEY_HOPS.forEach(([p, , , freq]) => chime(freq, when(p), .5, .17));
+  else if (kind === 'J') { for (let p = 0; p < .36; p += .08) tone(110, when(p), .1, .18); slide(520, 190, when(.55), span * .17, .1, 'triangle'); tone(1320, when(.75), .08, .15); noise(when(.81), span * .17, .32, 350, 3000); tone(90, when(.95), .25, .4); }
+  else if (kind === 'K') [523.25, 587.33, 659.25, 698.46, 783.99, 880, 987.77, 1046.5, 1174.66, 1318.51].forEach((freq, i) => chime(freq, when(i * .076), .25, .09));
+  else if (kind === 'L') { for (let p = 0; p < .72; p += .035) noise(when(p), .05, .05 + p * .09, 320); noise(when(.2), .14, .2, 900, 2600); noise(when(.46), .14, .2, 2600, 900); tone(80, when(.74), .35, .45); noise(when(.74), .2, .22, 1500); }
+  else if (kind === 'M') { for (let p = 0; p < .42; p += .045) { noise(when(p), .035, .2, 1500); tone(180 + p * 500, when(p), .04, .07); } noise(when(.56), span * .3, .3, 600, 3800); slide(900, 240, when(.56), span * .26, .06, 'triangle'); }
+  else if (kind === 'N') BUMPERS.forEach(([p], i) => { chime([1046.5, 1174.66, 1318.51, 1567.98, 1760][i], when(p), .3, .13); noise(when(p), .04, .14, 3000); });
+  else if (kind === 'O') { for (let p = 0; p < .32; p += .08) tone(330, when(p), .08, .1); for (let i = 0; i < 4; i++) slide(i % 2 ? 620 : 420, i % 2 ? 420 : 620, when(.35 + i * .065), span * .065, .08, 'triangle'); slide(300, 90, when(.76), span * .11, .12, 'triangle'); slide(140, 900, when(.87), .3, .16, 'sine'); }
+  else if (kind === 'P') { [0, 1, 2].forEach(i => { tone(150 - i * 28, when(.03 + i * .15), .2, .35); noise(when(.03 + i * .15), .12, .14, 380); }); noise(when(.58), .45, .42, 1200, 200); tone(65, when(.58), .35, .45); [1567.98, 1975.53, 2349.32].forEach((f, i) => chime(f, when(.8 + i * .045), .3, .07)); }
+  else if (kind === 'Q') { for (let i = 0; i < 4; i++) noise(when(i * .205), span * .2, .22, i % 2 ? 2400 : 600, i % 2 ? 600 : 2400); [.2, .42, .64].forEach(p => noise(when(p), .08, .12, 4000)); noise(when(.84), span * .16, .3, 500, 3200); }
+  else if (kind === 'R') STAIR_HOPS.slice(1).forEach(([p], k) => { tone([392, 349.23, 329.63, 293.66, 196][k], when(p), .22, .3); noise(when(p), .06, .12, 450); });
+  else if (kind === 'S') { slide(130, 520, when(.17), .26, .18, 'sine'); slide(150, 780, when(.51), .3, .2, 'sine'); slide(520, 1700, when(.55), span * .12, .06, 'sine'); slide(1500, 280, when(.79), span * .18, .08, 'sine'); tone(80, when(.96), .25, .4); }
+  else if (kind === 'T') { noise(start, span * .26, .24, 700, 2800); for (let p = .43; p < .86; p += .045) noise(when(p), .06, .06 + (p - .43) * .45, 900, 1600); slide(300, 900, when(.8), span * .19, .07, 'triangle'); }
+  else { let at = start, gap = .13; while (at < when(1) - .1) { tone(95, at, .09, .22); at += gap; gap = Math.max(.055, gap * .93); } }
+  [523.25, 659.25, 783.99, 1046.5].forEach(f => chime(f, when(1), 1.1, .1));
 }
 
 // 播完回呼 done；開球畫面在過場收起前就先準備好
-function cutIn(n, done) {
-  const el = $('cutin'), g = el.getContext('2d'), total = CUT.roll + CUT.hold + CUT.out;
+function cutIn(n, done, kind = 'A') {
+  const el = $('cutin'), g = el.getContext('2d'), long = rollSeconds(kind), total = long + CUT.hold + CUT.out;
   let start = null, handed = false;
-  el.classList.add('on'); cutSound();
+  el.classList.add('on'); cutSound(kind);
   requestAnimationFrame(function tick(now) {
     start ??= now;
     const t = (now - start) / 1000;
-    if (!handed && t >= CUT.roll + CUT.hold) { handed = true; done(); }
+    if (!handed && t >= long + CUT.hold) { handed = true; done(); }
     if (t >= total) { el.classList.remove('on'); return; }
-    paintCut(g, t, n);
+    paintCut(g, t, n, kind);
     requestAnimationFrame(tick);
   });
 }
@@ -951,6 +2052,7 @@ function draw() {
   stopMusic(); showBall(null); render();
   const n = pool[crypto.getRandomValues(new Uint32Array(1))[0] % pool.length];
   const spin = spinSound();
+  const kind = nextRoll();
   setTimeout(() => cutIn(n, () => {
     busy = false;
     current = n; revealed = !state.guess;
@@ -962,7 +2064,7 @@ function draw() {
     if (song) setTimeout(() => { if (current === n && !busy) loadTrack(song.id, true); }, wait);
     render();
     scheduleAuto();
-  }), spin);
+  }, kind), spin);
 }
 
 function scheduleAuto() {
@@ -972,7 +2074,7 @@ function scheduleAuto() {
 }
 
 function restart() {
-  state.drawn = []; save();
+  state.drawn = []; state.rollBag = []; state.lastRoll = null; save();
   current = null; $('auto').value = '0'; clearTimeout(autoTimer);
   stopMusic(); showBall(null); resetBalls(); render();
 }
@@ -1099,6 +2201,45 @@ $('guess').checked = state.guess;
 $('guess').onchange = e => { state.guess = e.target.checked; if (!state.guess) revealed = true; save(); render(); };
 $('voice').checked = state.voice;
 $('voice').onchange = e => { state.voice = e.target.checked; save(); };
+$('rollOrder').value = state.rollOrder || 'random';
+$('rollOrder').onchange = e => { state.rollOrder = e.target.value; save(); };
+// 轉球曲目設定
+function renderTunes() {
+  const options = Object.entries(TUNES).map(([key, tune]) => [key, tune.name]);
+  if (ownTrack) options.push(['own', `自選：${ownTrack.name}`]);
+  $('spinTune').replaceChildren(...options.map(([key, name]) => new Option(name, key)));
+  $('spinTune').value = options.some(([key]) => key === state.spinTune) ? state.spinTune : 'jingle';
+}
+$('spinTune').onchange = e => { state.spinTune = e.target.value; save(); };
+let trying = false;
+$('tuneTry').onclick = () => {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (trying || !Ctx) return;
+  audio ||= new Ctx(); audio.resume();
+  trying = true; $('tuneTry').disabled = true;
+  const wait = (playTune($('spinTune').value) - audio.currentTime + .8) * 1000;
+  setTimeout(() => { trying = false; $('tuneTry').disabled = false; }, wait);
+};
+$('tuneFile').onchange = async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  if (file.size > 15 * 1024 * 1024) { $('tuneStatus').textContent = '檔案超過 15 MB，請換小一點的音檔。'; return; }
+  $('tuneStatus').textContent = '讀取中…';
+  let buffer, bytes;
+  try { bytes = await file.arrayBuffer(); buffer = await decodeAudio(bytes.slice(0)); }
+  catch { $('tuneStatus').textContent = '這個檔案無法播放，請改用 MP3、M4A 或 WAV。'; return; }
+  ownTrack = { name: file.name, buffer };
+  state.spinTune = 'own'; save(); renderTunes();
+  try {
+    await fileStore('readwrite', store => store.put({ name: file.name, bytes }, 'spin'));
+    $('tuneStatus').textContent = '已換成自選音檔（從開頭播 3 秒，存在這台電腦的瀏覽器）。';
+  } catch { $('tuneStatus').textContent = '現在可以播放，但瀏覽器存不起來，重新整理後要再選一次。'; }
+};
+renderTunes();
+fileStore('readonly', store => store.get('spin'))
+  .then(async saved => { if (saved) { ownTrack = { name: saved.name, buffer: await decodeAudio(saved.bytes) }; renderTunes(); } })
+  .catch(() => {});
+
 $('spinMusic').checked = state.spinMusic;
 $('spinMusic').onchange = e => { state.spinMusic = e.target.checked; save(); };
 // 設定視窗開著時暫停自動抽；關閉後再繼續（剛開啟自動抽就立刻抽一顆）
@@ -1160,7 +2301,7 @@ applyTheme();
 // 字型載入完成後重畫，球號與底座字樣才會套用新字型
 Promise.all([document.fonts.load('700 40px "Cormorant Garamond"'), document.fonts.load('600 25px "Cormorant Garamond"')])
   .catch(() => {})
-  .then(() => { sprites = new Map(); buildMachine(); });
+  .then(() => { sprites = new Map(); drum3d?.reset(); buildMachine(); });
 requestAnimationFrame(frame);
 </script>
 <script src="https://open.spotify.com/embed/iframe-api/v1" async></script>
