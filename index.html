@@ -46,7 +46,7 @@
   a.open { color: #4be083; font-size: 14px; margin-left: auto; }
   select { font: inherit; background: #1b2a63; color: #fff; border: 1px solid #ffffff44; border-radius: 8px; padding: 4px 8px; }
   label { display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 15px; }
-  #history { list-style: none; max-height: 190px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+  #history { list-style: none; max-height: max(190px, calc(100vh - 520px)); overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
   #history button { width: 100%; display: flex; gap: 10px; text-align: left; align-items: center; padding: 6px 10px; font-size: 14px; }
   #history b { flex: 0 0 46px; color: #ffc93c; }
   #board { grid-column: 1 / -1; background: #090f2ecc; border: 1px solid #ffffff1f; border-radius: 16px; padding: 10px; display: flex; flex-direction: column; gap: 5px; }
@@ -57,6 +57,9 @@
   .cell.hit { background: #ff4d5e; color: #fff; font-weight: 800; box-shadow: 0 0 10px #ff4d5e99; cursor: pointer; }
   dialog { margin: auto; width: min(720px, 94vw); background: #0f1844; color: #fff; border: 1px solid #ffffff33; border-radius: 16px; padding: 20px; }
   dialog::backdrop { background: #000a; }
+  #settings { width: min(460px, 94vw); }
+  #settings[open] { display: flex; flex-direction: column; gap: 12px; }
+  #settings h3 { font-size: 14px; opacity: .7; border-top: 1px solid #b8892f55; padding-top: 10px; }
   dialog p { font-size: 14px; line-height: 1.7; color: #c8d1f5; margin: 8px 0; }
   textarea { width: 100%; height: 46vh; background: #060a22; color: #fff; border: 1px solid #ffffff33; border-radius: 10px; padding: 10px; font: 13px/1.7 ui-monospace, Menlo, monospace; white-space: pre; }
   code { background: #ffffff1a; padding: 1px 5px; border-radius: 4px; }
@@ -173,9 +176,7 @@
 <header>
   <div class="brand"><small>The Art of Living｜鳳凰城頂級住宅分享暨歲末交流晚宴</small><h1>Christmas Music Bingo</h1></div>
   <button id="wallBtn">📋 填卡說明</button>
-  <button id="songsBtn">📝 歌單設定</button>
-  <button id="cardsBtn">🎟 賓果卡</button>
-  <button id="themeBtn" title="依會場燈光切換畫面深淺">☀ 明亮版</button>
+  <button id="settingsBtn">⚙ 設定</button>
   <button id="fullBtn">⛶ 全螢幕</button>
 </header>
 <div class="lights" aria-hidden="true"></div>
@@ -212,24 +213,7 @@
       <button id="playBtn" disabled>▶ 繼續播／暫停</button>
       <a class="open" id="openLink" target="_blank" rel="noopener" hidden>在 Spotify 開啟 ↗</a>
     </div>
-    <label><input type="checkbox" id="guess"> 先藏曲名（由主持人決定猜歌、公布）</label>
-    <label><input type="checkbox" id="voice"> 語音報號</label>
-    <div class="row">
-      <label>自動抽
-        <select id="auto">
-          <option value="0">關</option>
-          <option value="30">每 30 秒</option>
-          <option value="45">每 45 秒</option>
-          <option value="60">每 60 秒</option>
-        </select>
-      </label>
-      <label>號碼 1～<select id="max"><option selected>20</option><option>25</option><option>50</option><option>75</option></select></label>
-    </div>
-    <div class="row">
-      <span class="grow">已抽出 <b id="count">0</b></span>
-      <button id="undoBtn">復原上一個</button>
-      <button id="resetBtn">重新開始</button>
-    </div>
+    <div>已抽出 <b id="count">0</b></div>
     <ul id="history"></ul>
   </aside>
 
@@ -244,6 +228,38 @@
   <b>The first 3 guests</b> to complete two lines will receive a gift!</p>
   <ol id="wallNums" aria-label="可填的號碼 1 到 20"></ol>
   <button id="wallClose">填好了，回到抽球</button>
+</dialog>
+
+<dialog id="settings">
+  <h2>設定</h2>
+  <h3>抽球</h3>
+  <label><input type="checkbox" id="guess"> 先藏曲名（由主持人決定猜歌、公布）</label>
+  <label><input type="checkbox" id="voice"> 語音報號</label>
+  <label><input type="checkbox" id="spinMusic"> 轉球音樂</label>
+  <div class="row">
+    <label>自動抽
+      <select id="auto">
+        <option value="0">關</option>
+        <option value="30">每 30 秒</option>
+        <option value="45">每 45 秒</option>
+        <option value="60">每 60 秒</option>
+      </select>
+    </label>
+    <label>號碼 1～<select id="max"><option selected>20</option><option>25</option><option>50</option><option>75</option></select></label>
+  </div>
+  <h3>活動前準備</h3>
+  <div class="row">
+    <button id="songsBtn">📝 歌單設定</button>
+    <button id="cardsBtn">🎟 賓果卡</button>
+    <button id="themeBtn" title="依會場燈光切換畫面深淺">☀ 明亮版</button>
+  </div>
+  <h3>更正與重置</h3>
+  <div class="row">
+    <button id="undoBtn">復原上一個</button>
+    <button id="resetBtn">重新開始</button>
+    <span class="grow"></span>
+    <button id="settingsClose" class="green">完成</button>
+  </div>
 </dialog>
 
 <dialog id="songsDialog">
@@ -268,7 +284,7 @@ const COLORS = ['#1d3c82', '#b4862a', '#1e6845', '#4b6ea6', '#8d1d33']; // 寶�
 const KEY = 'music-bingo-v1';
 
 const state = Object.assign(
-  { max: 20, drawn: [], songs: {}, text: '', guess: true, voice: false },
+  { max: 20, drawn: [], songs: {}, text: '', guess: true, voice: false, spinMusic: true },
   JSON.parse(localStorage.getItem(KEY) || '{}')
 );
 if (state.rules !== 'evening') Object.assign(state, { rules: 'evening', max: 20, guess: true, drawn: [] });
@@ -651,12 +667,54 @@ function speak(n) {
   return 1800;
 }
 
+/* ---------- 轉球音樂 ---------- */
+// 用瀏覽器直接合成《Jingle Bells》副歌（1857 年的老歌），不需要音檔
+const BEAT = 0.25; // 秒
+const TUNE = [ // [頻率, 拍數]
+  [659.25, 1], [659.25, 1], [659.25, 2], [659.25, 1], [659.25, 1], [659.25, 2],
+  [659.25, 1], [783.99, 1], [523.25, 1.5], [587.33, .5]
+];
+let audio = null;
+
+function tone(freq, at, length, volume) {
+  const osc = audio.createOscillator(), gain = audio.createGain();
+  osc.frequency.value = freq;
+  gain.gain.setValueAtTime(0, at);
+  gain.gain.linearRampToValueAtTime(volume, at + .008);
+  gain.gain.exponentialRampToValueAtTime(.001, at + length);
+  osc.connect(gain).connect(audio.destination);
+  osc.start(at); osc.stop(at + length);
+}
+
+// 鈴鐺音色：主音加一點高八度泛音
+function chime(freq, at, length, volume = .16) {
+  tone(freq, at, length, volume);
+  tone(freq * 2, at, length * .6, volume * .35);
+  tone(freq * 3.01, at, length * .3, volume * .12);
+}
+
+// 排好整段旋律，結尾的長音剛好落在開球時；回傳轉球時間（毫秒）
+function spinSound() {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!state.spinMusic || !Ctx) return 1800;
+  audio ||= new Ctx();
+  audio.resume();
+  let at = audio.currentTime + .08;
+  for (const [freq, beats] of TUNE) {
+    chime(freq, at, Math.max(.22, beats * BEAT * 1.3));
+    at += beats * BEAT;
+  }
+  chime(659.25, at, 1.1, .2); chime(1046.5, at, 1.1, .08);
+  return Math.round((at - audio.currentTime) * 1000);
+}
+
 function draw() {
   const pool = remaining();
   if (busy || !pool.length || document.querySelector('dialog[open]')) return;
   busy = true; current = null; guessing = false;
   stopMusic(); showBall(null); render();
   const n = pool[crypto.getRandomValues(new Uint32Array(1))[0] % pool.length];
+  const spin = spinSound();
   setTimeout(() => {
     busy = false;
     current = n; revealed = !state.guess;
@@ -668,7 +726,7 @@ function draw() {
     if (song) setTimeout(() => { if (current === n && !busy) loadTrack(song.id, true); }, wait);
     render();
     scheduleAuto();
-  }, 1800);
+  }, spin);
 }
 
 function scheduleAuto() {
@@ -720,6 +778,7 @@ async function fetchTitles() {
 }
 
 $('songsBtn').onclick = () => {
+  $('settings').close();
   clearTimeout(autoTimer); $('auto').value = '0';
   $('songsText').value = state.text || songLines(state.songs);
   $('status').textContent = '';
@@ -804,7 +863,23 @@ $('guess').checked = state.guess;
 $('guess').onchange = e => { state.guess = e.target.checked; if (!state.guess) revealed = true; save(); render(); };
 $('voice').checked = state.voice;
 $('voice').onchange = e => { state.voice = e.target.checked; save(); };
-$('auto').onchange = () => { clearTimeout(autoTimer); if (Number($('auto').value)) draw(); };
+$('spinMusic').checked = state.spinMusic;
+$('spinMusic').onchange = e => { state.spinMusic = e.target.checked; save(); };
+// 設定視窗開著時暫停自動抽；關閉後再繼續（剛開啟自動抽就立刻抽一顆）
+let autoAtOpen = '0';
+$('settingsBtn').onclick = () => {
+  clearTimeout(autoTimer); autoAtOpen = $('auto').value;
+  $('settings').showModal();
+};
+$('settingsClose').onclick = () => $('settings').close();
+$('settings').addEventListener('close', () => {
+  if (!Number($('auto').value)) return;
+  if ($('auto').value !== autoAtOpen) draw(); else scheduleAuto();
+});
+// 視窗關閉後不要把焦點留在上方按鈕，空白鍵才能直接抽球
+for (const d of document.querySelectorAll('dialog')) d.addEventListener('close', () => {
+  if (document.activeElement?.closest('header')) document.activeElement.blur();
+});
 $('max').value = String(state.max);
 $('max').onchange = e => {
   if (state.drawn.length && !confirm('改號碼範圍會清除目前抽出的紀錄，確定嗎？')) { e.target.value = String(state.max); return; }
@@ -815,10 +890,11 @@ $('undoBtn').onclick = () => {
   state.drawn.pop(); save();
   current = state.drawn.at(-1) || null; revealed = true;
   stopMusic(); showBall(current);
+  $('settings').close();
   if (current && state.songs[current]) loadTrack(state.songs[current].id, false);
   resetBalls(); render();
 };
-$('resetBtn').onclick = () => { if (!state.drawn.length || confirm('確定要清除已抽出的號碼，重新開始嗎？（歌單會保留）')) restart(); };
+$('resetBtn').onclick = () => { if (!state.drawn.length || confirm('確定要清除已抽出的號碼，重新開始嗎？（歌單會保留）')) { restart(); $('settings').close(); } };
 $('cardsBtn').onclick = () => window.open('cards.html', '_blank', 'noopener');
 $('fullBtn').onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
 document.addEventListener('keydown', e => {
