@@ -168,6 +168,9 @@
   body.night #wall .rule strong { color: #f3da94; }
   #wallNums { list-style: none; display: grid; grid-template-columns: repeat(10, 1fr); gap: 1.4vh 1.1vw; width: min(100%, 150vh); }
   #wallNums li { aspect-ratio: 1; border-radius: 50%; display: grid; place-items: center; font-size: min(5vh, 3.2vw); font-weight: 800; color: #0b1a3d; background: radial-gradient(circle at 36% 28%, #fffef6, #f0dfae 68%, #c29c4e); box-shadow: 0 4px 14px #0004; }
+  /* 動漫風滾球過場 */
+  #cutin { position: absolute; left: -4%; top: -4%; width: 108%; aspect-ratio: 1000 / 1080; z-index: 5; display: none; pointer-events: none; }
+  #cutin.on { display: block; }
   @media (prefers-reduced-motion: reduce) { .lights { animation: none; } #snow { display: none; } }
 </style>
 </head>
@@ -186,6 +189,7 @@
     <div class="machine">
       <canvas id="canvas" width="880" height="950"></canvas>
       <div class="bigball" id="bigball"><span id="bigtext"></span></div>
+      <canvas id="cutin" width="1000" height="1080" aria-hidden="true"></canvas>
     </div>
     <div id="remain"></div>
     <button id="drawBtn">抽一顆</button>
@@ -708,6 +712,238 @@ function spinSound() {
   return Math.round((at - audio.currentTime) * 1000);
 }
 
+/* ---------- 動漫風滾球過場 ---------- */
+const CUT = { roll: 1.7, hold: 1.25, out: .35 }; // 秒
+const clamp = v => Math.max(0, Math.min(1, v));
+const easeOut = v => 1 - (1 - v) ** 3;
+const backOut = v => 1 + 2.7 * (v - 1) ** 3 + 1.7 * (v - 1) ** 2;
+
+// 滾動路線：從遠方左側彈跳著衝到鏡頭前
+function ballAt(p) {
+  const e = easeOut(p);
+  const x = 500 + Math.sin(p * Math.PI * 2.1) * 330 * (1 - p);
+  const floor = 330 + 250 * e;
+  const hop = Math.abs(Math.sin(p * Math.PI * 3.5)) * 210 * (1 - p);
+  return { x, y: floor - hop, floor, r: 38 + 262 * p * p * (3 - 2 * p) };
+}
+
+function paintBall(g, x, y, r, color, angle, text, textScale = 1) {
+  g.save(); g.translate(x, y);
+  const body = g.createRadialGradient(-r * .35, -r * .4, r * .08, 0, 0, r);
+  body.addColorStop(0, '#ffffff'); body.addColorStop(.16, color); body.addColorStop(.72, color); body.addColorStop(1, '#05070f');
+  g.beginPath(); g.arc(0, 0, r, 0, Math.PI * 2); g.fillStyle = body; g.fill();
+  g.lineWidth = Math.max(3, r * .035); g.strokeStyle = '#05070f'; g.stroke(); // 漫畫描邊
+  g.save(); g.rotate(angle);
+  g.beginPath(); g.arc(0, 0, r * .62, 0, Math.PI * 2); g.fillStyle = '#fffaf0'; g.fill();
+  g.lineWidth = r * .045; g.strokeStyle = '#d9b35c'; g.stroke();
+  g.scale(textScale, textScale);
+  g.fillStyle = '#06122e'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = `800 ${r * .68}px ${NUM_FONT}`; g.fillText(text, 0, r * .03);
+  g.restore();
+  g.beginPath(); g.ellipse(-r * .38, -r * .56, r * .27, r * .13, -.6, 0, Math.PI * 2); g.fillStyle = '#ffffffcc'; g.fill();
+  g.restore();
+}
+
+/* 3D 球：用 WebGL 逐點算球面，不需要外部函式庫或圖片 */
+const ball3d = (() => {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 720;
+  const gl = canvas.getContext('webgl');
+  if (!gl) return null; // 不支援時改用平面球
+  const shader = (type, src) => {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, shader(gl.VERTEX_SHADER, 'attribute vec2 a; varying vec2 v; void main(){ v = a; gl_Position = vec4(a, 0.0, 1.0); }'));
+  gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, `
+    precision highp float;
+    varying vec2 v;
+    uniform mat3 rot;
+    uniform vec3 base;
+    uniform sampler2D label;
+    const float CAP = 0.60; // 號碼圓貼片佔球半徑的比例
+    // 一片貼在球面上的號碼圓：axis 是朝向，right/up 決定文字方向
+    void patch(vec3 p, vec3 axis, vec3 right, vec3 up, inout vec3 col) {
+      if (dot(p, axis) <= 0.0) return;
+      vec2 q = vec2(dot(p, right), dot(p, up)) / CAP;
+      float d = length(q);
+      if (d < 1.0) col = texture2D(label, q * 0.5 + 0.5).rgb;
+      else if (d < 1.1) col = vec3(0.90, 0.72, 0.34);
+    }
+    void main() {
+      float rr = dot(v, v);
+      if (rr > 1.0) discard;
+      vec3 n = vec3(v, sqrt(1.0 - rr)); // 畫面上的球面法向量
+      vec3 p = n * rot;                 // 換回球本身的座標
+      vec3 col = base;
+      // 細金色環帶：正面朝前時藏在球的邊緣，一滾動就掃過球面
+      col = mix(col, vec3(0.93, 0.76, 0.38), 1.0 - smoothstep(0.045, 0.06, abs(p.z)));
+      patch(p, vec3(0,0,1), vec3(1,0,0), vec3(0,1,0), col); // 號碼只有一面
+      // 光源固定在左上方，球轉的時候亮面和陰影不動，才有立體感
+      vec3 light = normalize(vec3(-0.45, 0.62, 0.65));
+      float diff = max(dot(n, light), 0.0);
+      vec3 h = normalize(light + vec3(0,0,1));
+      float spec = pow(max(dot(n, h), 0.0), 70.0);
+      float gloss = pow(max(dot(n, normalize(vec3(-0.25, 0.85, 0.75))), 0.0), 18.0);
+      vec3 out3 = col * (0.34 + 0.78 * diff) + spec * 0.85 + gloss * 0.16;
+      out3 += vec3(1.0, 0.78, 0.40) * pow(1.0 - n.z, 3.0) * 0.55 * smoothstep(0.2, -0.7, n.y + n.x * 0.4); // 右下金色反光
+      out3 *= 1.0 - 0.35 * pow(1.0 - n.z, 2.0);
+      float a = smoothstep(1.0, 0.992, rr);
+      gl_FragColor = vec4(min(out3, 1.0) * a, a);
+    }`));
+  gl.linkProgram(prog); gl.useProgram(prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const a = gl.getAttribLocation(prog, 'a');
+  gl.enableVertexAttribArray(a); gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 0, 0);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  for (const [k, val] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, val);
+
+  const face = document.createElement('canvas'), pen = face.getContext('2d');
+  face.width = face.height = 512;
+  let shown = null;
+  function setLabel(text) {
+    if (text === shown) return;
+    shown = text;
+    const g = pen.createRadialGradient(200, 180, 20, 256, 256, 300);
+    g.addColorStop(0, '#ffffff'); g.addColorStop(1, '#f3e7c8');
+    pen.fillStyle = g; pen.fillRect(0, 0, 512, 512);
+    pen.fillStyle = '#06122e'; pen.textAlign = 'center'; pen.textBaseline = 'middle';
+    pen.font = `800 ${text.length > 2 ? 190 : 290}px ${NUM_FONT}`; pen.fillText(text, 256, 272);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, face);
+  }
+
+  const uRot = gl.getUniformLocation(prog, 'rot'), uBase = gl.getUniformLocation(prog, 'base');
+  const mul = (A, B) => A.map(row => B[0].map((_, j) => row.reduce((sum, x, k) => sum + x * B[k][j], 0)));
+  return function render(color, text, roll, yaw, tilt) {
+    setLabel(text);
+    const [cx, sx, cy, sy, cz, sz] = [roll, yaw, tilt].flatMap(v => [Math.cos(v), Math.sin(v)]);
+    const m = mul([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]], mul([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]], [[1, 0, 0], [0, cx, -sx], [0, sx, cx]]));
+    gl.uniformMatrix3fv(uRot, false, [0, 1, 2].flatMap(j => [m[0][j], m[1][j], m[2][j]]));
+    gl.uniform3fv(uBase, [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16) / 255));
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    return canvas;
+  };
+})();
+
+function paintBall3d(g, x, y, r, color, text, roll, yaw, tilt) {
+  if (!ball3d) return paintBall(g, x, y, r, color, tilt, text);
+  g.drawImage(ball3d(color, text, roll, yaw, tilt), x - r, y - r, r * 2, r * 2);
+  g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2);
+  g.lineWidth = Math.max(3, r * .028); g.strokeStyle = '#05070f'; g.stroke(); // 漫畫描邊
+}
+
+// 集中線
+function focusLines(g, cx, cy, inner, count, color, seed) {
+  g.fillStyle = color;
+  for (let i = 0; i < count; i++) {
+    const k = Math.abs(Math.sin(i * 91.7 + seed * 37.3));
+    const a = i / count * Math.PI * 2 + k * .08, w = .006 + .016 * k, start = inner * (.85 + k * .6);
+    g.beginPath(); g.moveTo(cx + Math.cos(a) * start, cy + Math.sin(a) * start);
+    g.lineTo(cx + Math.cos(a - w) * 1100, cy + Math.sin(a - w) * 1100);
+    g.lineTo(cx + Math.cos(a + w) * 1100, cy + Math.sin(a + w) * 1100);
+    g.fill();
+  }
+}
+
+function comicText(g, text, x, y, size, angle, scale = 1) {
+  g.save(); g.translate(x, y); g.rotate(angle); g.scale(scale, scale);
+  g.font = `900 ${size}px "PingFang TC", "Noto Sans TC", sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.lineJoin = 'round';
+  g.lineWidth = size * .26; g.strokeStyle = '#06122e'; g.strokeText(text, 0, 0);
+  g.lineWidth = size * .1; g.strokeStyle = '#fff8e2'; g.strokeText(text, 0, 0);
+  g.fillStyle = '#e0a526'; g.fillText(text, 0, 0);
+  g.restore();
+}
+
+function paintCut(g, t, n) {
+  const color = colorOf(n), p = clamp((t - .12) / (CUT.roll - .12)), hit = t - CUT.roll;
+  const open = easeOut(clamp(t / .18)) * (1 - clamp((t - CUT.roll - CUT.hold) / CUT.out) ** 2);
+  g.clearRect(0, 0, 1000, 1080);
+  g.save();
+  const shake = hit > 0 && hit < .35 ? (1 - hit / .35) * 24 : 0;
+  g.translate(Math.sin(t * 90) * shake, Math.cos(t * 77) * shake);
+  // 斜切的漫畫分格，蓋住整個球機
+  const h = 530 * open;
+  const panel = () => {
+    g.beginPath(); g.moveTo(20, Math.max(72, 570 - h)); g.lineTo(980, Math.max(14, 540 - h));
+    g.lineTo(980, Math.min(1008, 540 + h)); g.lineTo(20, Math.min(1066, 600 + h)); g.closePath();
+  };
+  g.save(); panel(); g.clip();
+  const bg = g.createRadialGradient(500, 560, 40, 500, 560, 760);
+  bg.addColorStop(0, hit > 0 ? '#fff3c4' : '#4a6fc4'); bg.addColorStop(.45, hit > 0 ? '#e3ab3d' : '#16295c'); bg.addColorStop(1, '#050a1c');
+  g.fillStyle = bg; g.fillRect(0, 0, 1000, 1080);
+  const frame = Math.floor(t * 14); // 刻意跳格，像手繪動畫
+  focusLines(g, 500, 570, hit > 0 ? 390 : 430 - 90 * p, 90, hit > 0 ? '#ffffffd0' : '#ffffff55', frame);
+
+  if (hit < 0) {
+    // 木紋滑道
+    g.beginPath(); g.moveTo(455, 330); g.lineTo(545, 330); g.lineTo(1060, 1080); g.lineTo(-60, 1080); g.closePath();
+    g.fillStyle = '#d9b35c38'; g.fill(); g.lineWidth = 7; g.strokeStyle = '#f3da94'; g.stroke();
+    const b = ballAt(p);
+    g.beginPath(); g.ellipse(b.x, b.floor + b.r * .96, b.r * .85, b.r * .16, 0, 0, Math.PI * 2); g.fillStyle = '#00000070'; g.fill();
+    for (let i = 3; i > 0; i--) { // 殘影
+      const o = ballAt(clamp(p - i * .045));
+      g.globalAlpha = .13 * (4 - i) * (1 - p);
+      g.beginPath(); g.arc(o.x, o.y, o.r, 0, Math.PI * 2); g.fillStyle = color; g.fill();
+    }
+    g.globalAlpha = 1;
+    // 朝鏡頭翻滾 3 圈，左右彈跳時跟著傾斜，停下時剛好正面朝前
+    const left = (1 - p) ** 2;
+    paintBall3d(g, b.x, b.y, b.r, color, '?', -left * Math.PI * 6, Math.sin(p * Math.PI * 4) * .55 * (1 - p), -(b.x - 500) / 330 * .8);
+    if (p > .08) comicText(g, '咕嚕咕嚕…', 270 + Math.sin(frame) * 14, 190 + Math.cos(frame * 2) * 10, 76, -.18);
+  } else {
+    g.save(); g.translate(500, 570); g.rotate(hit * .5);
+    g.fillStyle = '#ffffff40';
+    for (let i = 0; i < 16; i++) { g.rotate(Math.PI / 8); g.beginPath(); g.moveTo(0, 0); g.lineTo(900, -70); g.lineTo(900, 70); g.fill(); }
+    g.restore();
+    const pop = backOut(clamp(hit / .3));
+    const wobble = Math.exp(-hit * 4.5) * Math.cos(hit * 15); // 停下後左右晃幾下
+    paintBall3d(g, 500, 590, 310 * (.86 + .14 * pop), color, String(n), wobble * .28, wobble * .6, wobble * -.1);
+    comicText(g, '登登！', 745, 185, 120, .16, backOut(clamp(hit / .25)));
+    for (let i = 0; i < 12; i++) { // 星星
+      const a = i * 2.4, d = 330 + (i % 3) * 55 + hit * 70, size = (14 + (i % 4) * 7) * clamp(hit * 6) * (.7 + .3 * Math.sin(hit * 18 + i));
+      const x = 500 + Math.cos(a) * d, y = 590 + Math.sin(a) * d;
+      g.beginPath();
+      for (let k = 0; k < 8; k++) { const rr = k % 2 ? size * .28 : size, aa = k * Math.PI / 4; g.lineTo(x + Math.cos(aa) * rr, y + Math.sin(aa) * rr); }
+      g.fillStyle = '#fffdf0'; g.fill();
+    }
+  }
+  // 白色閃光
+  const flash = Math.max(t < .16 ? 1 - t / .16 : 0, hit >= 0 && hit < .22 ? 1 - hit / .22 : 0);
+  if (flash) { g.fillStyle = `rgba(255,255,255,${flash})`; g.fillRect(0, 0, 1000, 1080); }
+  g.restore();
+  if (open > .02) { panel(); g.lineJoin = 'miter'; g.lineWidth = 16; g.strokeStyle = '#06122e'; g.stroke(); g.lineWidth = 6; g.strokeStyle = '#f3da94'; g.stroke(); }
+  g.restore();
+}
+
+// 過場音效：滾動的低鼓聲，停下時一聲亮鈴
+function cutSound() {
+  if (!state.spinMusic || !audio) return;
+  let at = audio.currentTime + .12, gap = .13;
+  while (at < audio.currentTime + CUT.roll - .1) { tone(95, at, .09, .22); at += gap; gap *= .93; if (gap < .055) gap = .055; }
+  at = audio.currentTime + CUT.roll;
+  [523.25, 659.25, 783.99, 1046.5].forEach(f => chime(f, at, 1.1, .1));
+}
+
+// 播完回呼 done；開球畫面在過場收起前就先準備好
+function cutIn(n, done) {
+  const el = $('cutin'), g = el.getContext('2d'), total = CUT.roll + CUT.hold + CUT.out;
+  let start = null, handed = false;
+  el.classList.add('on'); cutSound();
+  requestAnimationFrame(function tick(now) {
+    start ??= now;
+    const t = (now - start) / 1000;
+    if (!handed && t >= CUT.roll + CUT.hold) { handed = true; done(); }
+    if (t >= total) { el.classList.remove('on'); return; }
+    paintCut(g, t, n);
+    requestAnimationFrame(tick);
+  });
+}
+
 function draw() {
   const pool = remaining();
   if (busy || !pool.length || document.querySelector('dialog[open]')) return;
@@ -715,7 +951,7 @@ function draw() {
   stopMusic(); showBall(null); render();
   const n = pool[crypto.getRandomValues(new Uint32Array(1))[0] % pool.length];
   const spin = spinSound();
-  setTimeout(() => {
+  setTimeout(() => cutIn(n, () => {
     busy = false;
     current = n; revealed = !state.guess;
     state.drawn.push(n); save();
@@ -726,7 +962,7 @@ function draw() {
     if (song) setTimeout(() => { if (current === n && !busy) loadTrack(song.id, true); }, wait);
     render();
     scheduleAuto();
-  }, spin);
+  }), spin);
 }
 
 function scheduleAuto() {
