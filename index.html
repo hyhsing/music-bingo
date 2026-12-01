@@ -830,39 +830,76 @@ if (!still) {
 let spotifyApi = null, controller = null, creating = false, pendingUri = null;
 const CLIP_MS = 5000;
 let clipArmed = false, clipTimer = null;
+// 預先載入：cuedId 是播放器裡的歌，readyId 是已經準備好的歌，cuedFresh 表示載入後還沒播過
+let cuedId = null, readyId = null, cuedFresh = false, wantPlay = null, startTimers = [];
+const trackUri = id => 'spotify:track:' + id;
 
-function cancelClip() { clipArmed = false; clearTimeout(clipTimer); }
+function cancelClip() {
+  clipArmed = false; wantPlay = null;
+  clearTimeout(clipTimer); startTimers.forEach(clearTimeout); startTimers = [];
+}
 function onPlayback(e) {
-  if (!clipArmed || e.data.isPaused || e.data.isBuffering) return;
+  const { isPaused, isBuffering, position } = e.data;
+  // 聲音真的開始走（進度大於 0）才開始算 5 秒，緩衝的時間不會吃掉試聽
+  if (!clipArmed || isPaused || isBuffering || !(position > 0)) return;
   clipArmed = false;
-  clipTimer = setTimeout(() => controller.pause(), CLIP_MS);
+  clipTimer = setTimeout(() => controller.pause(), position < 2000 ? CLIP_MS - position : CLIP_MS);
 }
 function playClip() {
   if (!controller) return;
-  cancelClip(); clipArmed = true;
+  cancelClip(); clipArmed = true; cuedFresh = false;
   controller.restart();
 }
 
-window.onSpotifyIframeApiReady = api => { spotifyApi = api; if (pendingUri) loadTrack(pendingUri, false); };
-
-function loadTrack(id, autoplay) {
+// 先把歌放進播放器但不播。抽球時就呼叫，開球後才能馬上出聲
+function cueTrack(id) {
   pendingUri = id;
   cancelClip();
   if (!spotifyApi) return;
-  const uri = 'spotify:track:' + id;
   if (controller) {
-    controller.loadUri(uri);
-    if (autoplay) setTimeout(() => { if (pendingUri === id) { clipArmed = true; controller.play(); } }, 700);
+    if (cuedId === id && cuedFresh) return;
+    cuedId = id; readyId = null; cuedFresh = true;
+    controller.loadUri(trackUri(id));
   } else if (!creating) {
     creating = true;
-    spotifyApi.createController($('embed'), { uri, width: '100%', height: 152 }, c => {
+    spotifyApi.createController($('embed'), { uri: trackUri(id), width: '100%', height: 152 }, c => {
       controller = c;
-      if (pendingUri !== id) c.loadUri('spotify:track:' + pendingUri);
       c.addListener('playback_update', onPlayback);
-      if (autoplay) c.addListener('ready', () => { if (pendingUri === id) { clipArmed = true; c.play(); } });
+      c.addListener('ready', () => { readyId = cuedId; if (wantPlay === cuedId) beginClip(cuedId); });
+      cuedId = id; readyId = null; cuedFresh = true;
+      if (pendingUri !== id) { cuedId = pendingUri; c.loadUri(trackUri(pendingUri)); }
       render();
     });
   }
+}
+
+function beginClip(id) {
+  if (!controller || pendingUri !== id) return;
+  wantPlay = null; cuedFresh = false; clipArmed = true;
+  controller.play();
+  // 偶爾第一次叫不動，過 2.5 秒還沒出聲就再叫一次
+  startTimers.push(setTimeout(() => { if (clipArmed && pendingUri === id) controller.play(); }, 2500));
+}
+
+// 播 5 秒試聽：準備好就立刻播，還沒好就等它好了再播
+function startClip(id) {
+  if (pendingUri !== id) return;
+  wantPlay = id;
+  if (controller && readyId === id) return beginClip(id);
+  startTimers.push(setTimeout(() => { if (wantPlay === id) beginClip(id); }, 1500));
+}
+
+// 開網頁時先把播放器建好，第一顆球才不會多等
+function warmUpPlayer() {
+  const first = Object.values(state.songs)[0];
+  if (spotifyApi && !pendingUri && first) cueTrack(first.id);
+}
+
+window.onSpotifyIframeApiReady = api => { spotifyApi = api; if (pendingUri) cueTrack(pendingUri); else warmUpPlayer(); };
+
+function loadTrack(id, autoplay) {
+  cueTrack(id);
+  if (autoplay) startClip(id);
 }
 
 function stopMusic() { cancelClip(); if (controller) controller.pause(); }
@@ -2548,6 +2585,7 @@ function draw() {
   stopMusic(); showBall(null); render();
   const n = pool[crypto.getRandomValues(new Uint32Array(1))[0] % pool.length];
   const kind = nextRoll(), spin = spinSound(kind);
+  if (state.songs[n]) cueTrack(state.songs[n].id);
   setTimeout(() => cutIn(n, () => {
     busy = false;
     current = n; revealed = !state.guess;
@@ -2556,8 +2594,8 @@ function draw() {
     showBall(n);
     const wait = speak(n);
     const song = state.songs[n];
-    if (song) setTimeout(() => { if (current === n && !busy) loadTrack(song.id, true); }, wait);
     render();
+    if (song) { if (wait) setTimeout(() => { if (current === n && !busy) startClip(song.id); }, wait); else startClip(song.id); }
     scheduleAuto();
   }, kind), spin);
 }
@@ -2677,7 +2715,7 @@ async function loadSharedSongs() {
   state.songs = songs;
   // 不寫入瀏覽器儲存，之後更新 songs.json 才會生效
   state.text = '';
-  render(); fetchTitles();
+  render(); fetchTitles(); warmUpPlayer();
 }
 
 /* ---------- 控制 ---------- */
