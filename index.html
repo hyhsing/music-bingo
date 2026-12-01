@@ -58,6 +58,8 @@
   dialog { margin: auto; width: min(720px, 94vw); background: #0f1844; color: #fff; border: 1px solid #ffffff33; border-radius: 16px; padding: 20px; }
   dialog::backdrop { background: #000a; }
   #settings { width: min(460px, 94vw); }
+  #settings h2 { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+  #appVersion { font: 12px/1 -apple-system, "PingFang TC", "Noto Sans TC", sans-serif; opacity: .6; font-weight: 500; }
   #settings[open] { display: flex; flex-direction: column; gap: 8px; }
   #settings select { max-width: 270px; }
   #settings .upload input { font-size: 13px; max-width: 250px; }
@@ -264,7 +266,7 @@
 </dialog>
 
 <dialog id="settings">
-  <h2>設定</h2>
+  <h2>設定 <small id="appVersion"></small></h2>
   <h3>抽球</h3>
   <label><input type="checkbox" id="guess"> 先藏曲名（由主持人決定猜歌、公布）</label>
   <label><input type="checkbox" id="voice"> 語音報號</label>
@@ -345,6 +347,7 @@
 const $ = id => document.getElementById(id);
 const COLORS = ['#1d3c82', '#b4862a', '#1e6845', '#4b6ea6', '#8d1d33']; // 寶石色
 const KEY = 'music-bingo-v1';
+const APP_VERSION = '2026.12.01-A'; // 每次上傳新版都要改，設定視窗右上角看得到
 
 const state = Object.assign(
   { max: 20, drawn: [], songs: {}, text: '', guess: true, voice: false, spinMusic: true },
@@ -926,7 +929,7 @@ function render() {
     : song ? (song.title || '（曲名請看下方播放器）') : '這個號碼還沒設定歌曲';
   $('cover').classList.toggle('on', Boolean(song) && !revealed);
   $('cover').classList.toggle('guessing', guessing);
-  $('coverText').textContent = guessing ? '🎤 開放猜歌！這是哪一首？' : '🎧 請聽 5 秒前奏';
+  $('coverText').textContent = guessing ? '🎤 開放猜歌！這是哪一首？' : '🎧 請聽 5 秒片段';
   $('guessBtn').textContent = guessing ? '結束猜歌' : '🎤 開放猜歌';
   $('player').style.visibility = song ? 'visible' : 'hidden';
   $('playBtn').disabled = $('replayBtn').disabled = !(song && controller);
@@ -2910,6 +2913,7 @@ $('backupFile').onchange = async e => {
   } catch (error) { $('backupStatus').textContent = error.message || '匯入失敗，設定沒有改變。'; }
 };
 
+$('appVersion').textContent = `版本 ${APP_VERSION}`;
 $('spinMusic').checked = state.spinMusic;
 $('spinMusic').onchange = e => { state.spinMusic = e.target.checked; save(); };
 // 設定視窗開著時暫停自動抽；關閉後再繼續（剛開啟自動抽就立刻抽一顆）
